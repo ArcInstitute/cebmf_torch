@@ -245,3 +245,37 @@ def test_float32_runs():
     res = fl.result()
     assert res.n_factors >= 2
     assert np.isfinite(res.elbo)
+
+
+@pytest.mark.parametrize("family", ["point_normal", "point_laplace", "point_exponential"])
+def test_batched_group_prior_equals_loop(family):
+    """The vectorised fit over groups reaches the same per-group optima as fitting each group alone."""
+    rng = np.random.default_rng(0)
+    G, n = 6, 300
+    groups = np.repeat(np.arange(G), n)
+    parts = []
+    for g in range(G):
+        if g == 0:
+            theta = np.zeros(n)  # no signal: w -> 0
+        elif g == 1:
+            theta = rng.laplace(0, 2, n)  # dense: w -> 1
+        else:
+            theta = np.where(rng.random(n) < 0.1 * g, rng.laplace(0, 1 + 0.3 * g, n), 0.0)
+        if family == "point_exponential":
+            theta = np.abs(theta)
+        parts.append(theta + rng.normal(0, 0.7, n))
+    x = torch.tensor(np.concatenate(parts))
+    s = torch.full_like(x, 0.7)
+    gl = torch.as_tensor(groups)
+    base = get_prior(family)
+    loop = GroupPrior(base, gl, batched=False)(x, s, output_lfsr=True)
+    bat = GroupPrior(base, gl, batched=True)(x, s, output_lfsr=True)
+    for j in range(G):
+        sel = gl == j
+        ll_loop = float(base(x[sel], s[sel], g_init=loop.g.g[j], fix_g=True).log_lik)
+        ll_bat = float(base(x[sel], s[sel], g_init=bat.g.g[j], fix_g=True).log_lik)
+        assert ll_bat == pytest.approx(ll_loop, abs=1e-5)
+    assert (bat.lfsr - loop.lfsr).abs().max() < 5e-3
+    # A warm start from the batched fit does not get worse.
+    again = GroupPrior(base, gl)(x, s, g_init=bat.g)
+    assert float(again.log_lik) >= float(bat.log_lik) - 1e-8

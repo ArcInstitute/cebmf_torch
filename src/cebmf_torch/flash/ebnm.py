@@ -275,6 +275,45 @@ def _best_weight(lf: Tensor, lg: Tensor, rounds: int = 4, n_grid: int = 64) -> f
     return float(torch.sigmoid(torch.tensor(0.5 * (lo + hi), dtype=torch.float64)))
 
 
+def _log_mix_t(w: Tensor, lf: Tensor, lg: Tensor) -> Tensor:
+    """Per-entry log((1 - w) e^lf + w e^lg) with a per-entry weight tensor (w in [0, 1])."""
+    return torch.logaddexp(lf + torch.log1p(-w), lg + torch.log(w))
+
+
+def _segment_sum(v: Tensor, gidx: Tensor, G: int) -> Tensor:
+    """Sums of v over entries of each group (differentiable)."""
+    return torch.zeros((G, *v.shape[1:]), dtype=v.dtype, device=v.device).index_add(0, gidx, v)
+
+
+def _best_weight_grouped(lf: Tensor, lg: Tensor, gidx: Tensor, G: int, rounds: int = 4, n_grid: int = 64) -> Tensor:
+    """:func:`_best_weight` for G groups at once; returns the (G,) optimal weights."""
+    d = lg - lf
+    e = torch.exp(-d.abs())[:, None]
+    pos = (d > 0)[:, None]
+    num = torch.where(pos, 1 - e, e - 1)
+
+    def grad(wmat: Tensor) -> Tensor:  # (G, m) weights -> (G, m) derivatives
+        w = wmat[gidx]
+        den = torch.where(pos, w + (1 - w) * e, w * e + (1 - w))
+        return _segment_sum(num / den, gidx, G)
+
+    ends = grad(lf.new_tensor([0.0, 1.0]).expand(G, 2))
+    at_one = ends[:, 1] >= 0
+    at_zero = (ends[:, 0] <= 0) & ~at_one
+    lo = torch.full((G,), -40.0, dtype=lf.dtype, device=lf.device)
+    hi = torch.full((G,), 40.0, dtype=lf.dtype, device=lf.device)
+    t = torch.linspace(0.0, 1.0, n_grid, dtype=lf.dtype, device=lf.device)
+    for _ in range(rounds):
+        z = lo[:, None] + (hi - lo)[:, None] * t[None, :]
+        i = (grad(torch.sigmoid(z)) > 0).sum(1)
+        new_lo = torch.where(i > 0, z.gather(1, (i - 1).clamp(min=0)[:, None]).squeeze(1), lo)
+        new_hi = torch.where(i < n_grid, z.gather(1, i.clamp(max=n_grid - 1)[:, None]).squeeze(1), hi)
+        lo, hi = new_lo, new_hi
+    w = torch.sigmoid(0.5 * (lo + hi))
+    w = torch.where(at_one, torch.ones_like(w), w)
+    return torch.where(at_zero, torch.zeros_like(w), w)
+
+
 class _PointFamily(EBNM):
     """Shared fitting for point-mass-plus-slab priors with one slab parameter ``beta``.
 
@@ -286,8 +325,11 @@ class _PointFamily(EBNM):
 
     max_polish = 10
 
-    # subclasses: _slab(x, s, beta) -> per-entry log density; _beta0(x, s);
-    # _to_g(w, beta); _from_g(g) -> (w, beta)
+    # subclasses: _slab(x, s, beta) -> per-entry log density (beta may be per entry);
+    # _beta0_m2(mean of x^2) -> default beta; _to_g(w, beta); _from_g(g) -> (w, beta)
+
+    def _beta0(self, x, s) -> float:
+        return float(self._beta0_m2(x.square().mean()))
 
     def _null_g(self, ref):
         return self._to_g(0.0, 0.0)
@@ -355,6 +397,95 @@ class _PointFamily(EBNM):
         _, w, b = max(candidates, key=lambda c: c[0])
         return self._to_g(w, b)
 
+    def _estimate_grouped(self, x, s, gidx: Tensor, G: int, g_inits: list | None) -> list:
+        """Fit one prior per group at once (same steps as :meth:`_estimate`, vectorised).
+
+        The groups' objectives are independent, so their sum is optimised jointly
+        over (logit w, beta) vectors of length G; boundary refinement and the
+        choice among candidates (optimum, warm start, spike only) are per group.
+        """
+        dt, dev = x.dtype, x.device
+        # The summed objective is ~G times larger than one group's: keep per-group precision.
+        tol = self.tol / max(G, 1)
+        lf = _norm_logpdf(x, s.square())
+        cnt = torch.bincount(gidx, minlength=G)
+        has_data = cnt > 0
+        m2 = _segment_sum(x.square(), gidx, G) / cnt.clamp(min=1)
+        b_default = self._beta0_m2(m2)
+        w_init = torch.full((G,), math.nan, dtype=dt, device=dev)
+        b_init = torch.full((G,), math.nan, dtype=dt, device=dev)
+        if g_inits is not None:
+            for j, gj in enumerate(g_inits):
+                if gj is not None:
+                    w_init[j], b_init[j] = self._from_g(gj)
+        has_init = ~torch.isnan(w_init)
+        w0 = torch.where(has_init, w_init.clamp(1e-3, 1 - 1e-3), torch.full_like(w_init, 0.5))
+        b0 = torch.where(has_init & (w_init > 0), b_init, b_default)
+        alpha = torch.log(w0 / (1 - w0)).requires_grad_(True)
+        beta = b0.clone().requires_grad_(True)
+
+        def slab(b):
+            return self._slab(x, s, b[gidx])
+
+        if bool((~has_init).any()):
+            # Dense groups: optimum at w = 1 (see _estimate).
+            b1 = beta.detach().clone().requires_grad_(True)
+            _minimize(lambda: -_segment_sum(slab(b1), gidx, G).sum(), [b1], self.max_iter, tol)
+            with torch.no_grad():
+                dense = (~has_init) & (_best_weight_grouped(lf, slab(b1.detach()), gidx, G) >= 1.0)
+                alpha[dense] = math.log(1 / 1e-3 - 1)
+                beta[dense] = b1.detach()[dense]
+
+        def joint():
+            a = alpha[gidx]
+            return -_segment_sum(torch.logaddexp(lf + tF.logsigmoid(-a), slab(beta) + tF.logsigmoid(a)), gidx, G).sum()
+
+        _minimize(joint, [alpha, beta], self.max_iter, tol)
+        w = torch.sigmoid(alpha.detach())
+        polish = (w < 0.01) | (w > 0.99)
+        if bool(polish.any()):
+            prev = -math.inf
+            for _ in range(self.max_polish):
+                with torch.no_grad():
+                    w = torch.where(polish, _best_weight_grouped(lf, slab(beta.detach()), gidx, G), w)
+                wi = w[gidx]
+                _minimize(
+                    lambda wi=wi: -_segment_sum(_log_mix_t(wi, lf, slab(beta)), gidx, G).sum(),
+                    [beta],
+                    self.max_iter,
+                    tol,
+                )
+                with torch.no_grad():
+                    ll = float(_segment_sum(_log_mix_t(w[gidx], lf, slab(beta)), gidx, G)[polish].sum())
+                if ll - prev <= 1e-12 * (1.0 + abs(ll)):
+                    break
+                prev = ll
+
+        with torch.no_grad():
+            b = beta.detach()
+            ll_opt = _segment_sum(_log_mix_t(w[gidx], lf, slab(b)), gidx, G)
+            ll_spike = _segment_sum(lf, gidx, G)
+            wi = torch.where(has_init, w_init, torch.full_like(w_init, 0.5))
+            bi = torch.where(has_init, b_init, b0)
+            ll_init = _segment_sum(_log_mix_t(wi[gidx], lf, slab(bi)), gidx, G)
+            neg = torch.full_like(ll_opt, -math.inf)
+            ll_opt = torch.where(torch.isfinite(ll_opt) & torch.isfinite(b), ll_opt, neg)
+            ll_init = torch.where(has_init & (w_init > 0) & torch.isfinite(ll_init), ll_init, neg)
+            cands = torch.stack([ll_opt, ll_init, ll_spike], 1)
+            choice = cands.argmax(1).tolist()
+        w_l, b_l, wi_l, bi_l, b0_l = (t.tolist() for t in (w, b, w_init, b_init, b0))
+        out = []
+        for j in range(G):
+            if not bool(has_data[j]):
+                out.append(None if g_inits is None else g_inits[j])
+            elif choice[j] == 0:
+                out.append(self._to_g(w_l[j], b_l[j]))
+            elif choice[j] == 1:
+                out.append(self._to_g(wi_l[j], bi_l[j]))
+            else:
+                out.append(self._to_g(0.0, b0_l[j]))
+        return out
+
     def _gamma(self, x, s, w, lg):
         """Posterior slab probability and log marginal density per entry."""
         lf = _norm_logpdf(x, s.square())
@@ -378,8 +509,8 @@ class PointNormal(_PointFamily):
     def _slab(self, x, s, beta):
         return _norm_logpdf(x, s.square() + beta.exp())
 
-    def _beta0(self, x, s):
-        return math.log(max(float(x.square().mean()), 1e-300))
+    def _beta0_m2(self, m2: Tensor) -> Tensor:
+        return torch.log(m2.clamp_min(1e-300))
 
     def _to_g(self, w, beta):
         return PointNormalG(w, math.exp(0.5 * beta))
@@ -419,8 +550,8 @@ class PointLaplace(_PointFamily):
         lg, _, _ = _laplace_slab_terms(x, s, beta.exp())
         return lg
 
-    def _beta0(self, x, s):
-        return -0.5 * math.log(max(float(x.square().mean()) / 2.0, 1e-300))
+    def _beta0_m2(self, m2: Tensor) -> Tensor:
+        return -0.5 * torch.log((m2 / 2.0).clamp_min(1e-300))
 
     def _to_g(self, w, beta):
         return PointLaplaceG(w, math.exp(beta))
@@ -463,8 +594,8 @@ class PointExponential(_PointFamily):
     def _slab(self, x, s, beta):
         return logg_exp_convolved_with_normal(x, s, beta.exp())
 
-    def _beta0(self, x, s):
-        return -0.5 * math.log(max(float(x.square().mean()), 1e-300))
+    def _beta0_m2(self, m2: Tensor) -> Tensor:
+        return -0.5 * torch.log(m2.clamp_min(1e-300))
 
     def _to_g(self, w, beta):
         return PointExpG(w, math.exp(beta))
@@ -589,9 +720,11 @@ class GroupPrior(EBNM):
 
     name = "group"
 
-    def __init__(self, base: EBNM, groups: Tensor):
+    def __init__(self, base: EBNM, groups: Tensor, batched: bool = True):
         super().__init__(base.max_iter, base.tol)
         self.base = base
+        # Point priors fit all groups in one vectorised optimisation (much faster on a GPU).
+        self.batched = batched and isinstance(base, _PointFamily)
         self.sign = base.sign
         groups = torch.as_tensor(groups).long()
         self.groups = groups
@@ -617,8 +750,27 @@ class GroupPrior(EBNM):
         lfsr = torch.empty_like(x) if output_lfsr else None
         ll = x.new_zeros((), dtype=torch.float64)
         gs = []
+        g_fit = None
+        if self.batched and not fix_g:
+            x64, s64 = x.to(torch.float64), s.to(torch.float64)
+            gidx = self.groups.to(x.device)
+            ok = torch.isfinite(s64) & (s64 > 0)
+            g_fit = self.base._estimate_grouped(
+                x64[ok], s64[ok], gidx[ok], self.n_groups, None if g_init is None else list(g_init.g)
+            )
         for j, idx in enumerate(self._indices(x.device)):
             gi = None if g_init is None else g_init.g[j]
+            if g_fit is not None:
+                if g_fit[j] is None:
+                    gs.append(gi)
+                    continue
+                res = self.base(x[idx], s[idx], g_init=g_fit[j], fix_g=True, output_lfsr=output_lfsr)
+                mean[idx], mean2[idx] = res.mean, res.mean2
+                if output_lfsr:
+                    lfsr[idx] = res.lfsr
+                ll = ll + res.log_lik
+                gs.append(res.g)
+                continue
             if idx.numel() == 0:
                 gs.append(gi)
                 continue
@@ -634,7 +786,7 @@ class GroupPrior(EBNM):
 def subset_prior(ebnm: EBNM, idx: Tensor) -> EBNM:
     """Restrict a prior to a subset of entries (only matters for :class:`GroupPrior`)."""
     if isinstance(ebnm, GroupPrior):
-        sub = GroupPrior(ebnm.base, ebnm.groups.to(idx.device)[idx].cpu())
+        sub = GroupPrior(ebnm.base, ebnm.groups.to(idx.device)[idx].cpu(), batched=ebnm.batched)
         sub.n_groups = ebnm.n_groups
         return sub
     return ebnm

@@ -18,7 +18,7 @@ import time
 import numpy as np
 import torch
 
-from cebmf_torch.flash import Flash
+from cebmf_torch.flash import Flash, GroupPrior, get_prior
 
 
 def simulate(G, n, P, K, missing, seed):
@@ -49,6 +49,8 @@ def main():
     ap.add_argument("--dtype", default="float64", choices=["float32", "float64"])
     ap.add_argument("--prior", default="point_laplace")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--group-prior", action="store_true", help="separate prior per group on the loadings")
+    ap.add_argument("--unbatched", action="store_true", help="fit group priors in a loop (for comparison)")
     ap.add_argument("--device", default="cuda", help="cuda (default; fails without a GPU) or cpu")
     a = ap.parse_args()
 
@@ -70,7 +72,11 @@ def main():
     out["init_intercept_s"] = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    fl.greedy(Kmax=a.kmax, ebnm=a.prior)
+    ebnm = a.prior
+    if a.group_prior:
+        lprior = GroupPrior(get_prior(a.prior), fl.row_groups.cpu(), batched=not a.unbatched)
+        ebnm = (lprior, get_prior(a.prior))
+    fl.greedy(Kmax=a.kmax, ebnm=ebnm)
     sync()
     out["greedy_s"] = time.perf_counter() - t0
     out["greedy_iterations"] = sum(h.get("iterations", 0) for h in fl.history if h["step"] == "greedy")
