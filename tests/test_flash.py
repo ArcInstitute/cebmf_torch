@@ -279,3 +279,42 @@ def test_batched_group_prior_equals_loop(family):
     # A warm start from the batched fit does not get worse.
     again = GroupPrior(base, gl)(x, s, g_init=bat.g)
     assert float(again.log_lik) >= float(bat.log_lik) - 1e-8
+
+
+def test_save_load_roundtrip_and_resume(tmp_path):
+    """A saved fit restores to the same ELBO and state; a resumed backfit keeps improving."""
+    Y, groups = _stacked(seed=5)
+    kw = {"var_type": "group_column", "row_groups": groups, "device": "cpu", "verbose": 0}
+    fl = Flash(Y, **kw)
+    fl.add_intercept(groups=True)
+    lprior = GroupPrior(get_prior("point_laplace"), torch.as_tensor(groups))
+    ck = tmp_path / "fit.pt"
+    fl.greedy(Kmax=3, ebnm=(lprior, "point_laplace"), checkpoint=str(ck), checkpoint_every=0.0)
+    assert ck.exists()
+    fl.backfit(maxiter=3)
+    fl.save(str(ck), extra={"stage": "test"})
+
+    back = Flash.load(str(ck), Y, **kw)
+    assert back.checkpoint_extra == {"stage": "test"}
+    assert back.K == fl.K
+    assert back.obj == pytest.approx(fl.obj, abs=1e-6)
+    torch.testing.assert_close(back.R, fl.R)
+    torch.testing.assert_close(back.noise.tau, fl.noise.tau)
+    assert [fx is None for fx in back.fix] == [fx is None for fx in fl.fix]
+    # Continue both identically: same next step.
+    fl.backfit(maxiter=2, extrapolate=False)
+    back.backfit(maxiter=2, extrapolate=False)
+    assert back.obj == pytest.approx(fl.obj, abs=1e-6)
+    res = back.result()
+    assert np.isnan(res.L_lfsr[:, :3]).all()  # fixed intercept loadings
+
+
+def test_load_rejects_other_data(tmp_path):
+    Y, groups = _stacked(seed=6)
+    fl = Flash(Y, var_type=2, device="cpu", verbose=0).greedy(Kmax=1)
+    ck = tmp_path / "fit.pt"
+    fl.save(str(ck))
+    with pytest.raises(ValueError):
+        Flash.load(str(ck), Y[:-1], var_type=2, device="cpu", verbose=0)
+    with pytest.raises(ValueError):
+        Flash.load(str(ck), Y, var_type=0, device="cpu", verbose=0)

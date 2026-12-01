@@ -783,6 +783,13 @@ class GroupPrior(EBNM):
     def __repr__(self) -> str:
         return f"GroupPrior({self.base!r}, n_groups={self.n_groups})"
 
+    def __getstate__(self):
+        # Index caches hold device tensors; rebuild them after unpickling.
+        state = dict(self.__dict__)
+        state["_idx_cache"] = {}
+        state["groups"] = self.groups.cpu()
+        return state
+
     def _indices(self, device):
         key = str(device)
         if key not in self._idx_cache:

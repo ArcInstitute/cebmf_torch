@@ -105,6 +105,22 @@ new factor, so it does not stop when the ELBO stops rising and runs to
 Missing entries (NaN) are skipped, so genes that are not measured in a group
 can simply be left missing in that group's rows.
 
+Checkpoints
+-----------
+
+Long fits can be saved and resumed. :meth:`~cebmf_torch.flash.Flash.save` writes the
+factors, fitted priors, fixed entries, noise and history (not the data);
+:meth:`~cebmf_torch.flash.Flash.load` restores them given the same data and settings and
+checks that the ELBO is unchanged. ``greedy`` and ``backfit`` take ``checkpoint=path`` and
+``checkpoint_every=seconds`` to save periodically; the saved ``extra`` dict (``stage``,
+``iteration``) is available as ``fl.checkpoint_extra`` after loading::
+
+    fl.greedy(Kmax=200, ebnm=..., checkpoint="fit.pt")
+    ...
+    fl = Flash.load("fit.pt", Y, var_type="group_column", row_groups=lines)
+    if fl.checkpoint_extra["stage"] == "greedy_done":
+        fl.backfit(checkpoint="fit.pt")
+
 Computation
 -----------
 

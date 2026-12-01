@@ -26,6 +26,7 @@ update costs O(NP) regardless of the number of factors.
 from __future__ import annotations
 
 import math
+import os
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -223,6 +224,7 @@ class Flash:
         self.is_valid: list[bool] = []
         self.fix: list[tuple[int, Tensor] | None] = []  # (dim, fixed mask) or None
         self.history: list[dict] = []
+        self.checkpoint_extra: dict = {}
 
         self.R = self.Y.clone()
         self.R2 = self.noise.zeros_stat()  # sum of R^2 per cell (tau-weighted for 'full')
@@ -548,9 +550,17 @@ class Flash:
         tol: float | None = None,
         warmstart: bool = False,
         init_seed: int = 666,
+        checkpoint: str | None = None,
+        checkpoint_every: float = 600.0,
     ) -> Flash:
-        """Add up to ``Kmax`` factors one at a time (flashier ``flash_greedy``)."""
+        """Add up to ``Kmax`` factors one at a time (flashier ``flash_greedy``).
+
+        With ``checkpoint`` (a file path), the fit is saved with :meth:`save` at most every
+        ``checkpoint_every`` seconds after a factor is added, and when greedy addition ends
+        (``extra = {"stage": "greedy" | "greedy_done"}``); resume with :meth:`load`.
+        """
         tol = self.tol if tol is None else tol
+        last_save = time.perf_counter()
         pair = self._resolve_ebnm(ebnm)
         signs = [pair[0].sign, pair[1].sign]
         added = 0
@@ -584,6 +594,9 @@ class Flash:
                 self.history.append(
                     {"step": "greedy", "k": k + 1, "iterations": it, "elbo": self.obj, "seconds": secs}
                 )
+                if checkpoint and time.perf_counter() - last_save >= checkpoint_every:
+                    self.save(checkpoint, extra={"stage": "greedy"})
+                    last_save = time.perf_counter()
             else:
                 self._rank1_R(self.L[:, k], self.F[:, k], 1.0)
                 self._drop([k])
@@ -591,6 +604,8 @@ class Flash:
                 self._log(1, f"factor {k + 1} did not increase the ELBO; greedy addition stops")
                 break
         self._log(1, f"greedy: {added} factors added in {time.perf_counter() - t0:.1f} s")
+        if checkpoint:
+            self.save(checkpoint, extra={"stage": "greedy_done"})
         return self
 
     def backfit(
@@ -600,8 +615,16 @@ class Flash:
         warmstart: bool = True,
         maxiter: int = 500,
         tol: float | None = None,
+        checkpoint: str | None = None,
+        checkpoint_every: float = 600.0,
     ) -> Flash:
-        """Refit factors in turn until the ELBO converges (flashier ``flash_backfit``)."""
+        """Refit factors in turn until the ELBO converges (flashier ``flash_backfit``).
+
+        With ``checkpoint``, the fit is saved at most every ``checkpoint_every`` seconds
+        (``extra = {"stage": "backfit", "iteration": it}``) and at the end
+        (``{"stage": "backfit_done"}``). A resumed backfit restarts the extrapolation
+        step size, which only affects speed.
+        """
         tol = self.tol if tol is None else tol
         if self.K == 0:
             return self
@@ -611,11 +634,16 @@ class Flash:
         start_obj = self.obj
         it = 0
 
+        last_save = [t0]
+
         def progress(msg: str) -> None:
             now = time.perf_counter()
             if self.verbose >= 2 or (self.verbose >= 1 and now - last[0] >= self.progress_every):
                 print(f"backfit iter {it} ({now - t0:.0f} s): ELBO {self.obj:.6f}, {msg}", flush=True)
                 last[0] = now
+            if checkpoint and now - last_save[0] >= checkpoint_every:
+                self.save(checkpoint, extra={"stage": "backfit", "iteration": it})
+                last_save[0] = time.perf_counter()
 
         self._log(1, f"backfit: {len(kset)} factors, tol {tol:.3g}, maxiter {maxiter}")
         if not extrapolate:
@@ -660,6 +688,8 @@ class Flash:
         if it == maxiter:
             self._log(1, f"backfit: reached maxiter = {maxiter} before converging")
         self.history.append({"step": "backfit", "iterations": it, "elbo": self.obj, "seconds": secs})
+        if checkpoint:
+            self.save(checkpoint, extra={"stage": "backfit_done", "iteration": it})
         return self
 
     def _update_kset(self, kset: list[int], warmstart: bool) -> None:
@@ -818,6 +848,83 @@ class Flash:
         if backfit:
             self.backfit(kset=ks)
         return ks
+
+    # ------------------------------------------------------------- checkpoints
+    def save(self, path: str, extra: dict | None = None) -> None:
+        """Save the fit (factors, priors, noise, history), not the data.
+
+        The file holds L, F, their second moments, KL terms, fitted priors and prior
+        specifications, fixed entries, flags, the noise precisions, the ELBO and the
+        history (with ``torch.save``; written to a temporary file, then renamed). Restore
+        with :meth:`load`, which needs the same data. ``extra`` is stored as given.
+        """
+        state = {
+            "format": 1,
+            "N": self.N,
+            "P": self.P,
+            "K": self.K,
+            "noise_kind": self.noise.kind,
+            "noise_estimate": self.noise.estimate,
+            "group_labels": self.group_labels,
+            "L": self.L.cpu(),
+            "F": self.F.cpu(),
+            "L2": self.L2.cpu(),
+            "F2": self.F2.cpu(),
+            "KL": self.KL.cpu(),
+            "V": self.V.cpu(),
+            "tau": self.noise.tau.cpu(),
+            "g": self.g,
+            "ebnm": self.ebnm,
+            "is_zero": list(self.is_zero),
+            "is_valid": list(self.is_valid),
+            "fix": [None if fx is None else (fx[0], fx[1].cpu()) for fx in self.fix],
+            "obj": self.obj,
+            "history": list(self.history),
+            "extra": dict(extra or {}),
+        }
+        tmp = f"{path}.tmp"
+        torch.save(state, tmp)
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path: str, data, **kwargs) -> Flash:
+        """Restore a fit saved with :meth:`save`.
+
+        ``data`` and ``kwargs`` (``S``, ``var_type``, ``row_groups``, ``dtype``, ``device``,
+        ...) must describe the same data as when the fit was saved; dimensions, noise
+        structure and row groups are checked. The residual is rebuilt from the data and
+        the restored ELBO is compared with the saved one. The saved ``extra`` dict is
+        available as ``.checkpoint_extra``.
+        """
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        fl = cls(data, **kwargs)
+        if (state["N"], state["P"]) != (fl.N, fl.P):
+            raise ValueError(f"checkpoint is for a {state['N']} x {state['P']} matrix, data are {fl.N} x {fl.P}")
+        if (state["noise_kind"], state["noise_estimate"]) != (fl.noise.kind, fl.noise.estimate):
+            raise ValueError("checkpoint was saved with another noise structure")
+        if state["group_labels"] is not None and list(state["group_labels"]) != list(fl.group_labels or []):
+            raise ValueError("checkpoint was saved with other row groups")
+        dev, dt = fl.device, fl.dtype
+        fl.K = state["K"]
+        fl.L, fl.F = state["L"].to(dev, dt), state["F"].to(dev, dt)
+        fl.L2, fl.F2 = state["L2"].to(dev, dt), state["F2"].to(dev, dt)
+        fl.KL = state["KL"].to(dev)
+        fl.V = state["V"].to(dev)
+        fl.noise.tau = state["tau"].to(dev, dt)
+        fl.g, fl.ebnm = state["g"], state["ebnm"]
+        fl.is_zero, fl.is_valid = list(state["is_zero"]), list(state["is_valid"])
+        fl.fix = [None if fx is None else (fx[0], fx[1].to(dev)) for fx in state["fix"]]
+        fl.history = list(state["history"])
+        fl.checkpoint_extra = state["extra"]
+        fl._recompute_R()
+        fl._refresh_R2()
+        fl._update_tau_and_obj(update_tau=False)
+        if abs(fl.obj - state["obj"]) > 1e-6 * max(1.0, abs(state["obj"])):
+            warnings.warn(
+                f"restored ELBO {fl.obj:.6f} differs from the saved {state['obj']:.6f}; are the data the same?",
+                stacklevel=2,
+            )
+        return fl
 
     # ----------------------------------------------------------------- output
     def result(self, lfsr: bool = True) -> FlashResult:
