@@ -19,6 +19,13 @@ Core Classes
    :undoc-members:
    :show-inheritance:
 
+flashier-style EBMF
+-------------------
+
+.. automodule:: cebmf_torch.flash
+   :members:
+   :undoc-members:
+
 EBNM Solvers
 ------------
 

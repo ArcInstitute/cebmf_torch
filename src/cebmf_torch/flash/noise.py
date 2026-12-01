@@ -1,0 +1,210 @@
+"""Residual-variance structures for the flash engine.
+
+The precision ``tau_ij`` of entry (i, j) is shared within a *cell*:
+
+=================  ==========================  ======================
+kind               tau_ij                      flashier equivalent
+=================  ==========================  ======================
+``"constant"``     tau                         ``var_type = 0``
+``"row"``          tau_i                       ``var_type = 1``
+``"column"``       tau_j                       ``var_type = 2``
+``"group_column"`` tau_{g(i), j}               none (new)
+``"full"``         tau_ij (fixed only)         ``S`` matrix, ``var_type = NULL``
+=================  ==========================  ======================
+
+Every kind except ``"full"`` can be estimated (the maximum-likelihood update
+``tau_c = n_c / E[sum of squared residuals in c]``) or fixed from user-supplied
+standard errors. ``"group_column"`` gives each (row group, column) pair its own
+variance, e.g. one residual SD per (cell line, gene) when rows from several
+cell lines are stacked.
+
+All cell reductions take row blocks of the residual matrix ``R`` (zero at
+missing entries) and of the observed mask ``Z`` so that no extra N x P buffer
+is needed.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import Tensor
+
+KINDS = ("constant", "row", "column", "group_column", "full")
+_LOG_2PI = math.log(2.0 * math.pi)
+
+
+class Noise:
+    """Precision structure and its sufficient statistics.
+
+    Parameters
+    ----------
+    kind : str
+        One of :data:`KINDS`.
+    N, P : int
+        Data dimensions.
+    estimate : bool
+        Estimate tau (True) or keep the given value fixed (False).
+    row_groups : Tensor or None
+        (N,) integer labels 0..G-1, required for ``"group_column"``.
+    tau : Tensor or None
+        Fixed precision (``estimate=False``): 0-d, (N,), (P,), (G, P) or (N, P).
+    """
+
+    def __init__(self, kind, N, P, estimate, dtype, device, row_groups=None, tau=None):
+        if kind not in KINDS:
+            raise ValueError(f"noise kind must be one of {KINDS}, got {kind!r}")
+        if kind == "full" and estimate:
+            raise ValueError("a full (N x P) precision matrix can only be fixed, not estimated")
+        self.kind, self.N, self.P, self.estimate = kind, N, P, estimate
+        self.dtype, self.device = dtype, device
+        self.row_groups = None
+        self.G = 1
+        if kind == "group_column":
+            if row_groups is None:
+                raise ValueError("noise kind 'group_column' needs row_groups")
+            self.row_groups = torch.as_tensor(row_groups, device=device).long()
+            if self.row_groups.shape != (N,):
+                raise ValueError(f"row_groups must have length N = {N}")
+            self.G = int(self.row_groups.max()) + 1
+        shape = self.cell_shape
+        if tau is None:
+            self.tau = torch.ones(shape, dtype=dtype, device=device)
+        else:
+            self.tau = torch.as_tensor(tau, dtype=dtype, device=device).reshape(shape).clone()
+        self.counts: Tensor | None = None  # observed entries per cell (float64)
+        self.log_tau_full: Tensor | None = None  # sum of log tau over observed entries ("full")
+
+    # ------------------------------------------------------------------ shapes
+    @property
+    def cell_shape(self) -> tuple:
+        return {
+            "constant": (),
+            "row": (self.N,),
+            "column": (self.P,),
+            "group_column": (self.G, self.P),
+            "full": (self.N, self.P),
+        }[self.kind]
+
+    @property
+    def stat_shape(self) -> tuple:
+        """Shape of the residual sums of squares (scalar for ``full``: tau-weighted)."""
+        return () if self.kind == "full" else self.cell_shape
+
+    def zeros_stat(self) -> Tensor:
+        return torch.zeros(self.stat_shape, dtype=torch.float64, device=self.device)
+
+    # ------------------------------------------------------------- weighting
+    def wmatvec(self, M: Tensor, r0: int, r1: int, v: Tensor, tau: Tensor | None = None) -> Tensor:
+        """sum_j tau_ij M_ij v_j for the rows r0:r1 of a block ``M``."""
+        t = self.tau if tau is None else tau
+        k = self.kind
+        if k == "constant":
+            return t * (M @ v)
+        if k == "row":
+            return t[r0:r1] * (M @ v)
+        if k == "column":
+            return M @ (t * v)
+        if k == "group_column":
+            g = self.row_groups[r0:r1]
+            return (M @ (t * v[None, :]).T).gather(1, g[:, None]).squeeze(1)
+        return (M * t[r0:r1]) @ v
+
+    def wrmatvec(self, M: Tensor, r0: int, r1: int, u: Tensor, tau: Tensor | None = None) -> Tensor:
+        """sum_i tau_ij M_ij u_i over the rows r0:r1 (u is the block's slice)."""
+        t = self.tau if tau is None else tau
+        k = self.kind
+        if k == "constant":
+            return t * (M.T @ u)
+        if k == "row":
+            return M.T @ (t[r0:r1] * u)
+        if k == "column":
+            return t * (M.T @ u)
+        if k == "group_column":
+            g = self.row_groups[r0:r1]
+            onehot = torch.zeros(r1 - r0, self.G, dtype=M.dtype, device=M.device)
+            onehot.scatter_(1, g[:, None], u[:, None])
+            return (t * (onehot.T @ M)).sum(0)
+        return (M * t[r0:r1]).T @ u
+
+    # ------------------------------------------------------------ statistics
+    def add_sq(self, out: Tensor, Rb: Tensor, r0: int, r1: int) -> None:
+        """Accumulate per-cell sums of R^2 for one row block into ``out``."""
+        k = self.kind
+        if k == "constant":
+            out += Rb.square().sum(dtype=torch.float64)
+        elif k == "row":
+            out[r0:r1] += Rb.square().sum(1, dtype=torch.float64)
+        elif k == "column":
+            out += Rb.square().sum(0, dtype=torch.float64)
+        elif k == "group_column":
+            out.index_add_(0, self.row_groups[r0:r1], Rb.square().to(torch.float64))
+        else:
+            out += (Rb.square() * self.tau[r0:r1]).sum(dtype=torch.float64)
+
+    def add_outer(self, out: Tensor, Zb: Tensor, r0: int, r1: int, a: Tensor, b: Tensor) -> None:
+        """Accumulate per-cell sums of Z_ij a_i b_j (a: block slice, b: (P,))."""
+        k = self.kind
+        if k == "constant":
+            out += (a @ (Zb @ b)).to(torch.float64)
+        elif k == "row":
+            out[r0:r1] += (a * (Zb @ b)).to(torch.float64)
+        elif k == "column":
+            out += ((Zb.T @ a) * b).to(torch.float64)
+        elif k == "group_column":
+            g = self.row_groups[r0:r1]
+            onehot = torch.zeros(r1 - r0, self.G, dtype=Zb.dtype, device=Zb.device)
+            onehot.scatter_(1, g[:, None], a[:, None])
+            out += ((onehot.T @ Zb) * b[None, :]).to(torch.float64)
+        else:
+            out += (a @ ((Zb * self.tau[r0:r1]) @ b)).to(torch.float64)
+
+    def add_counts(self, out: Tensor, Zb: Tensor, r0: int, r1: int) -> None:
+        k = self.kind
+        if k == "constant":
+            out += Zb.sum(dtype=torch.float64)
+        elif k == "row":
+            out[r0:r1] += Zb.sum(1, dtype=torch.float64)
+        elif k == "column":
+            out += Zb.sum(0, dtype=torch.float64)
+        elif k == "group_column":
+            out.index_add_(0, self.row_groups[r0:r1], Zb.to(torch.float64))
+        else:
+            out += Zb.sum(dtype=torch.float64)
+
+    def set_counts(self, counts: Tensor, log_tau_full: Tensor | None = None) -> None:
+        self.counts = counts
+        self.log_tau_full = log_tau_full
+
+    # ---------------------------------------------------------- update / ELBO
+    def update(self, ER2: Tensor) -> None:
+        """Maximum-likelihood update of tau from expected residual sums of squares."""
+        if not self.estimate:
+            return
+        n = self.counts
+        tau = n / ER2.clamp_min(torch.finfo(torch.float64).eps)
+        self.tau = torch.where(n > 0, tau, torch.ones_like(tau)).to(self.dtype)
+
+    def loglik(self, ER2: Tensor) -> Tensor:
+        """Expected log-likelihood of the data given E[R^2] per cell (float64)."""
+        if self.kind == "full":
+            n = self.counts
+            return -0.5 * (n * _LOG_2PI - self.log_tau_full + ER2)
+        n = self.counts
+        tau = self.tau.to(torch.float64)
+        obs = n > 0
+        terms = n * (_LOG_2PI - torch.log(torch.where(obs, tau, torch.ones_like(tau)))) + tau * ER2
+        return -0.5 * torch.where(obs, terms, torch.zeros_like(terms)).sum()
+
+    def var_from_tau(self) -> float:
+        """Total residual variance over observed entries (for the PVE)."""
+        if self.kind == "full":
+            raise RuntimeError("use Flash._full_var_from_tau for 'full' noise")
+        n = self.counts
+        tau = self.tau.to(torch.float64)
+        return float(torch.where(n > 0, n / tau, torch.zeros_like(tau)).sum())
+
+    def residual_sd(self) -> Tensor | None:
+        if self.kind == "full":
+            return None
+        return 1.0 / self.tau.sqrt()

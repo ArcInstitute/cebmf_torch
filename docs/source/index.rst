@@ -15,6 +15,7 @@ Welcome to the cebmf_torch documentation!
    examples
    hmm_priors
    point_exponential
+   flash
    api
 
 .. include:: ../../README.md

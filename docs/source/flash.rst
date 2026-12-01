@@ -1,0 +1,119 @@
+flashier-style EBMF (``cebmf_torch.flash``)
+===========================================
+
+:class:`cebmf_torch.flash.Flash` reimplements the fitting algorithms of the R
+package `flashier <https://github.com/willwerscheid/flashier>`_ on PyTorch, so
+that the same models can be fitted to large matrices on a GPU. It uses
+flashier's variational objective (ELBO) and bookkeeping; fits can be compared
+with flashier number for number.
+
+.. contents::
+   :local:
+
+Model and algorithms
+--------------------
+
+.. math::
+
+   Y = \sum_k \ell_k f_k^\top + E, \qquad E_{ij} \sim N(0, 1/\tau_{ij}),
+   \qquad \ell_k \sim g^{(k)}_\ell, \; f_k \sim g^{(k)}_f,
+
+where the priors :math:`g` are estimated by empirical Bayes (one empirical
+Bayes normal means problem per factor and side). The engine provides:
+
+=====================================  ==========================================
+flashier                               ``Flash``
+=====================================  ==========================================
+``flash_init(data, S, var_type)``      ``Flash(data, S=..., var_type=...)``
+``flash_greedy(Kmax, ebnm_fn)``        ``.greedy(Kmax, ebnm=...)``
+``flash_backfit()``                    ``.backfit()`` (extrapolation on by default)
+``flash_nullcheck()``                  ``.nullcheck()``
+``flash_factors_init(init)``           ``.factors_init(L, F, ebnm=...)``
+``flash_factors_fix(kset, which_dim)`` ``.factors_fix(kset, which_dim=...)``
+``flash_add_intercept(rowwise=TRUE)``  ``.add_intercept()``
+``fl$L_pm``, ``fl$F_lfsr``, ``fl$pve`` ``.result()`` (:class:`FlashResult`)
+``flash(...)``                         :func:`cebmf_torch.flash.flash`
+=====================================  ==========================================
+
+Methods return the ``Flash`` object, so calls can be chained::
+
+    from cebmf_torch.flash import Flash
+
+    fl = Flash(Y, var_type=2)                 # residual variance per column
+    fl.add_intercept(ebnm="normal")
+    fl.greedy(Kmax=50, ebnm="point_laplace").backfit().nullcheck()
+    res = fl.result()                         # L_pm, F_pm, L_psd, F_psd, L_lfsr, F_lfsr, pve, elbo
+
+Priors
+------
+
+``ebnm`` takes a name or an :class:`~cebmf_torch.flash.EBNM` instance, or a
+pair ``(loadings prior, factors prior)``. Point priors fix the mode at zero, as
+ebnm does by default.
+
+======================== ============================= =====================================
+name                     ebnm function                 notes
+======================== ============================= =====================================
+``point_normal``         ``ebnm_point_normal``         flashier's default
+``point_laplace``        ``ebnm_point_laplace``
+``point_exponential``    ``ebnm_point_exponential``    nonnegative
+``normal``               ``ebnm_normal``               e.g. for intercepts
+``normal_scale_mixture`` ``ebnm_normal_scale_mixture`` grid differs from ebnm's (see below)
+======================== ============================= =====================================
+
+The parametric families agree with ebnm 1.1-42 in log-likelihood (to 1e-6),
+posterior moments and lfsr (to about 1e-4). ``normal_scale_mixture`` uses
+cebmf_torch's scale grid, which is finer than ebnm's, so its fit is close to but
+not identical with ebnm's.
+
+:class:`~cebmf_torch.flash.GroupPrior` fits a separate prior per group of
+entries, like ebnm's ``ebnm_group``. On the loadings of stacked data (rows from
+several cell lines, say) each group gets its own sparsity and scale, so a factor
+can be strong in one group and absent from another.
+
+Residual variance
+-----------------
+
+``var_type`` follows flashier: ``0`` (constant), ``1`` (per row), ``2`` (per
+column). In addition, ``var_type="group_column"`` estimates one variance per
+(row group, column), given ``row_groups``. With known standard errors ``S``
+(scalar, row or column vector, or matrix) and ``var_type=None`` the noise is
+fixed. Combining known and estimated variance (flashier's "noisy" variance
+types) is not implemented yet.
+
+Stacked data sets
+-----------------
+
+For rows from several groups (e.g. Perturb-seq constructs from several cell
+lines), use a variance per (group, column), one intercept per group and, if
+wanted, group-specific priors on the loadings::
+
+    from cebmf_torch.flash import Flash, GroupPrior, get_prior
+
+    fl = Flash(Y, var_type="group_column", row_groups=line_of_row)
+    fl.add_intercept(groups=True)            # one fixed baseline per line
+    lprior = GroupPrior(get_prior("point_laplace"), fl.row_groups)
+    fl.greedy(Kmax=100, ebnm=(lprior, "point_laplace")).backfit().nullcheck()
+
+Factors added with :meth:`~cebmf_torch.flash.Flash.factors_init` (for
+example fixed covariates) are not scored until they are updated. As in
+flashier, while any factor is unscored the greedy step accepts every non-zero
+new factor, so it does not stop when the ELBO stops rising and runs to
+``Kmax``. To keep the stopping rule, update such factors first, e.g.
+``fl.backfit(kset=covariate_factors)``, before ``fl.greedy(...)``.
+
+Missing entries (NaN) are skipped, so genes that are not measured in a group
+can simply be left missing in that group's rows.
+
+Computation
+-----------
+
+The engine keeps the data, the observed mask and the residual matrix
+:math:`R = Z \odot (Y - LF^\top)` on the device. A factor update changes
+:math:`R` by a rank-one term and costs O(NP), whatever the number of factors;
+sums over the N x P matrix are done in row blocks (``block_elems``) to bound
+temporary memory. Use ``dtype=torch.float64`` (default) when ELBO differences
+matter: flashier's convergence tolerance is :math:`\sqrt{\epsilon}\,NP`.
+
+Not implemented yet: tensors, low-rank or sparse data input, posterior
+samplers, Kronecker and "noisy" variance types, parallel backfits and timeouts.

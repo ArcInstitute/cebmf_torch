@@ -1,0 +1,854 @@
+"""A flashier-style EBMF engine on PyTorch.
+
+``Flash`` reimplements the fitting algorithms of the R package flashier
+(Willwerscheid et al.): greedy addition of factors, backfitting with
+extrapolation, the null check, fixed factors and intercepts. It uses the same
+variational objective (ELBO) and bookkeeping, so fits can be compared with
+flashier directly. Two additions serve stacked data sets (e.g. several cell
+lines in one matrix): a residual variance per (row group, column)
+(``var_type="group_column"``) and priors fitted separately per row group
+(:class:`~cebmf_torch.flash.ebnm.GroupPrior`).
+
+Model::
+
+    Y = sum_k l_k f_k' + E,   E_ij ~ N(0, 1 / tau_ij),
+    l_k ~ g_l^(k),  f_k ~ g_f^(k)  (priors estimated by empirical Bayes)
+
+Implementation notes
+--------------------
+The engine keeps the data ``Y`` (NaN replaced by 0), the observed mask ``Z``
+and the residual ``R = Z * (Y - L F')``. A factor update changes ``R`` by a
+rank-one term (O(NP)); sums of squared residuals per noise cell are reduced
+block by block. The variance part of E[R^2] is kept per factor, so a factor
+update costs O(NP) regardless of the number of factors.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+import warnings
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from .ebnm import EBNM, GroupPrior, get_prior, subset_prior
+from .noise import Noise
+
+_LOG_2PI = math.log(2.0 * math.pi)
+_DBL_EPS = float(np.finfo(np.float64).eps)
+
+
+@dataclass
+class FlashResult:
+    """Summary of a fit (the analogue of a flashier ``flash`` object).
+
+    Matrices are on the CPU as float64 numpy arrays; factors are columns.
+    """
+
+    n_factors: int
+    elbo: float
+    L_pm: np.ndarray
+    F_pm: np.ndarray
+    L_psd: np.ndarray
+    F_psd: np.ndarray
+    L_lfsr: np.ndarray | None
+    F_lfsr: np.ndarray | None
+    pve: np.ndarray
+    residuals_sd: np.ndarray | None
+    fitted_g: list
+    fixed: list
+    history: list = field(default_factory=list)
+
+    def fitted(self) -> np.ndarray:
+        """Posterior mean of the low-rank part, L F'."""
+        return self.L_pm @ self.F_pm.T
+
+
+def _as_tensor(x, dtype, device) -> Tensor:
+    if isinstance(x, Tensor):
+        return x.to(dtype=dtype, device=device)
+    return torch.as_tensor(np.asarray(x), dtype=dtype, device=device)
+
+
+def _nm_loglik(x: Tensor, s: Tensor, m: Tensor, m2: Tensor) -> Tensor:
+    """E_q log N(x | theta, s^2), summed over entries with finite positive s (float64)."""
+    x, s, m, m2 = (t.to(torch.float64) for t in (x, s, m, m2))
+    ok = torch.isfinite(s) & (s > 0)
+    if not bool(ok.all()):
+        x, s, m, m2 = x[ok], s[ok], m[ok], m2[ok]
+    s2 = s.square()
+    return -0.5 * (torch.log(2 * math.pi * s2) + (m2 - 2 * x * m + x.square()) / s2).sum()
+
+
+class Flash:
+    """Empirical Bayes matrix factorization with flashier's algorithms.
+
+    Parameters
+    ----------
+    data : array-like or Tensor
+        N x P data matrix; NaN entries are missing.
+    S : float, array-like or None
+        Known standard errors (scalar, (N,), (P,) or (N, P)). With ``S`` the
+        noise is fixed (flashier ``var_type = NULL``); combining given and
+        estimated variances is not implemented.
+    var_type : int, str or None
+        0 / ``"constant"``, 1 / ``"row"``, 2 / ``"column"`` (flashier codes),
+        ``"group_column"`` (one variance per (row group, column); needs
+        ``row_groups``), or None when ``S`` is given.
+    row_groups : array-like or None
+        (N,) labels of row groups (any hashable values). Used by
+        ``var_type="group_column"`` and by :meth:`add_intercept`.
+    dtype : torch.dtype
+        float64 (default; the ELBO sums ~NP terms) or float32.
+    device : str, torch.device or None
+        Defaults to CUDA when available.
+    block_elems : int
+        Maximum entries per row block in N x P reductions (bounds temporaries).
+    verbose : int
+        0 silent, 1 progress per factor / backfit milestone, 2 every iteration.
+    """
+
+    # ------------------------------------------------------------------ setup
+    def __init__(
+        self,
+        data,
+        S=None,
+        var_type: int | str | None = 0,
+        row_groups=None,
+        dtype: torch.dtype = torch.float64,
+        device=None,
+        block_elems: int = 2**26,
+        verbose: int = 1,
+    ):
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = torch.device(device)
+        self.dtype = dtype
+        self.verbose = verbose
+
+        Y = _as_tensor(data, dtype, self.device)
+        if Y.ndim != 2:
+            raise ValueError("data must be a matrix")
+        self.N, self.P = Y.shape
+        Z = torch.isfinite(Y)
+
+        # Row groups: map labels to 0..G-1 (order of first appearance).
+        self.group_labels = None
+        self.row_groups = None
+        if row_groups is not None:
+            labels = np.asarray(row_groups)
+            if labels.shape != (self.N,):
+                raise ValueError(f"row_groups must have length {self.N}")
+            uniq, inv = np.unique(labels, return_inverse=True)
+            self.group_labels = list(uniq)
+            self.row_groups = torch.as_tensor(inv, device=self.device).long()
+
+        # Noise structure.
+        vt = {0: "constant", 1: "row", 2: "column"}.get(var_type, var_type)
+        if S is not None:
+            if vt is not None:
+                raise NotImplementedError(
+                    "S together with an estimated variance (flashier 'noisy' variance types) is not "
+                    "implemented; pass var_type=None to treat S as the full noise SD."
+                )
+            S_t = _as_tensor(S, dtype, self.device)
+            if S_t.ndim == 0:
+                kind, tau = "constant", 1.0 / S_t.square()
+            elif S_t.ndim == 1 and S_t.numel() == self.N and S_t.numel() != self.P:
+                kind, tau = "row", 1.0 / S_t.square()
+            elif S_t.ndim == 1 and S_t.numel() == self.P and S_t.numel() != self.N:
+                kind, tau = "column", 1.0 / S_t.square()
+            elif S_t.shape == (self.N, self.P):
+                kind = "full"
+                bad = ~(torch.isfinite(S_t) & (S_t > 0))
+                if bool((bad & Z).any()):
+                    warnings.warn("Entries with non-finite or non-positive S are treated as missing.", stacklevel=2)
+                Z = Z & ~bad
+                tau = torch.where(Z, 1.0 / torch.where(Z, S_t, torch.ones_like(S_t)).square(), torch.zeros_like(S_t))
+            else:
+                raise ValueError("S must be a scalar, a vector of length N or P, or an N x P matrix")
+            self.noise = Noise(kind, self.N, self.P, estimate=False, dtype=dtype, device=self.device, tau=tau)
+        else:
+            if vt not in ("constant", "row", "column", "group_column"):
+                raise ValueError("var_type must be 0, 1, 2, 'constant', 'row', 'column' or 'group_column'")
+            self.noise = Noise(
+                vt, self.N, self.P, estimate=True, dtype=dtype, device=self.device, row_groups=self.row_groups
+            )
+
+        self.Y = torch.where(Z, Y, torch.zeros_like(Y))
+        self.Z = Z
+        self.any_missing = not bool(Z.all())
+        del Y
+
+        br = max(1, min(self.N, block_elems // max(self.P, 1)))
+        self.blocks = [(r0, min(r0 + br, self.N)) for r0 in range(0, self.N, br)]
+
+        # Factor state.
+        self.K = 0
+        self.L = torch.zeros(self.N, 0, dtype=dtype, device=self.device)
+        self.F = torch.zeros(self.P, 0, dtype=dtype, device=self.device)
+        self.L2 = self.L.clone()
+        self.F2 = self.F.clone()
+        self.KL = torch.zeros(0, 2, dtype=torch.float64, device=self.device)
+        self.V = torch.zeros((0, *self.noise.stat_shape), dtype=torch.float64, device=self.device)
+        self.g: list[list[Any]] = []
+        self.ebnm: list[list[EBNM]] = []
+        self.is_zero: list[bool] = []
+        self.is_valid: list[bool] = []
+        self.fix: list[tuple[int, Tensor] | None] = []  # (dim, fixed mask) or None
+        self.history: list[dict] = []
+
+        self.R = self.Y.clone()
+        self.R2 = self.noise.zeros_stat()  # sum of R^2 per cell (tau-weighted for 'full')
+
+        counts = self.noise.zeros_stat() if self.noise.kind != "full" else torch.zeros((), dtype=torch.float64)
+        counts = counts.to(self.device)
+        log_tau = None
+        for r0, r1 in self.blocks:
+            self.noise.add_counts(counts, self._Zb(r0, r1), r0, r1)
+        if self.noise.kind == "full":
+            log_tau = torch.where(self.Z, torch.log(torch.where(self.Z, self.noise.tau, 1.0)), 0.0).sum(
+                dtype=torch.float64
+            )
+        self.noise.set_counts(counts, log_tau)
+        if self.noise.kind == "group_column" and bool((counts.sum(1) == 0).any()):
+            raise ValueError("a row group has no observed entries")
+
+        # flashier's default convergence tolerance (flash_init).
+        self.tol = math.sqrt(_DBL_EPS) * self.N * self.P
+        self._refresh_R2()
+        self._update_tau_and_obj()
+
+    # ----------------------------------------------------------- small helpers
+    def _log(self, level: int, msg: str) -> None:
+        if self.verbose >= level:
+            print(msg, flush=True)
+
+    def _Zb(self, r0: int, r1: int) -> Tensor:
+        return self.Z[r0:r1].to(self.dtype)
+
+    def _ER2(self) -> Tensor:
+        return self.R2 + (self.V.sum(0) if self.K else 0.0)
+
+    def _refresh_R2(self) -> None:
+        R2 = self.noise.zeros_stat()
+        for r0, r1 in self.blocks:
+            self.noise.add_sq(R2, self.R[r0:r1], r0, r1)
+        self.R2 = R2
+
+    def _recompute_R(self) -> None:
+        for r0, r1 in self.blocks:
+            Rb = self.Y[r0:r1] - self.L[r0:r1] @ self.F.T
+            self.R[r0:r1] = Rb.masked_fill_(~self.Z[r0:r1], 0.0)
+
+    def _rank1_R(self, lv: Tensor, fv: Tensor, alpha: float) -> None:
+        """R += alpha * Z * (lv fv')."""
+        for r0, r1 in self.blocks:
+            Rb = self.R[r0:r1]
+            Rb.addr_(lv[r0:r1], fv, alpha=alpha)
+            Rb.masked_fill_(~self.Z[r0:r1], 0.0)
+
+    def _variance_term(self, k: int) -> Tensor:
+        """Per-cell sums of Z_ij Var(l_ik f_jk) = Z_ij (E[l^2] E[f^2] - E[l]^2 E[f]^2)."""
+        l2, f2 = self.L2[:, k], self.F2[:, k]
+        ll, ff = self.L[:, k].square(), self.F[:, k].square()
+        out = self.noise.zeros_stat()
+        if bool(torch.equal(l2, ll)) and bool(torch.equal(f2, ff)):
+            return out
+        for r0, r1 in self.blocks:
+            Zb = self._Zb(r0, r1)
+            self.noise.add_outer(out, Zb, r0, r1, l2[r0:r1], f2)
+            self.noise.add_outer(out, Zb, r0, r1, -ll[r0:r1], ff)
+        return out
+
+    def _data_loglik(self) -> Tensor:
+        return self.noise.loglik(self._ER2())
+
+    def _update_tau_and_obj(self, update_tau: bool = True) -> None:
+        if update_tau:
+            self.noise.update(self._ER2())
+        self.obj = float(self.KL.sum() + self._data_loglik())
+
+    def obj_valid(self) -> bool:
+        return all(self.is_valid)
+
+    # ------------------------------------------------------------ factor state
+    def _append(self, lv: Tensor, fv: Tensor, ebnm_pair: list[EBNM]) -> int:
+        k = self.K
+        self.L = torch.cat([self.L, lv[:, None]], 1)
+        self.F = torch.cat([self.F, fv[:, None]], 1)
+        self.L2 = torch.cat([self.L2, lv.square()[:, None]], 1)
+        self.F2 = torch.cat([self.F2, fv.square()[:, None]], 1)
+        self.KL = torch.cat([self.KL, self.KL.new_zeros(1, 2)], 0)
+        self.V = torch.cat([self.V, self.noise.zeros_stat()[None]], 0)
+        self.g.append([None, None])
+        self.ebnm.append(list(ebnm_pair))
+        self.is_zero.append(bool((lv == 0).all() or (fv == 0).all()))
+        self.is_valid.append(False)
+        self.fix.append(None)
+        self.K += 1
+        return k
+
+    def _drop(self, ks: list[int]) -> None:
+        keep = [k for k in range(self.K) if k not in set(ks)]
+        idx = torch.as_tensor(keep, dtype=torch.long, device=self.device)
+        self.L, self.F = self.L[:, idx], self.F[:, idx]
+        self.L2, self.F2 = self.L2[:, idx], self.F2[:, idx]
+        self.KL, self.V = self.KL[idx], self.V[idx]
+        self.g = [self.g[k] for k in keep]
+        self.ebnm = [self.ebnm[k] for k in keep]
+        self.is_zero = [self.is_zero[k] for k in keep]
+        self.is_valid = [self.is_valid[k] for k in keep]
+        self.fix = [self.fix[k] for k in keep]
+        self.K = len(keep)
+
+    def _snapshot(self, k: int) -> dict:
+        return {
+            "k": k,
+            "l": self.L[:, k].clone(),
+            "f": self.F[:, k].clone(),
+            "l2": self.L2[:, k].clone(),
+            "f2": self.F2[:, k].clone(),
+            "KL": self.KL[k].clone(),
+            "V": self.V[k].clone(),
+            "g": list(self.g[k]),
+            "is_zero": self.is_zero[k],
+            "is_valid": self.is_valid[k],
+            "tau": self.noise.tau.clone(),
+            "R2": self.R2.clone(),
+            "obj": self.obj,
+        }
+
+    def _restore(self, snap: dict) -> None:
+        k = snap["k"]
+        self._rank1_R(self.L[:, k], self.F[:, k], 1.0)
+        self._rank1_R(snap["l"], snap["f"], -1.0)
+        self.L[:, k], self.F[:, k] = snap["l"], snap["f"]
+        self.L2[:, k], self.F2[:, k] = snap["l2"], snap["f2"]
+        self.KL[k], self.V[k] = snap["KL"], snap["V"]
+        self.g[k] = snap["g"]
+        self.is_zero[k], self.is_valid[k] = snap["is_zero"], snap["is_valid"]
+        self.noise.tau, self.R2, self.obj = snap["tau"], snap["R2"], snap["obj"]
+
+    def _snapshot_all(self) -> dict:
+        return {
+            "L": self.L.clone(),
+            "F": self.F.clone(),
+            "L2": self.L2.clone(),
+            "F2": self.F2.clone(),
+            "KL": self.KL.clone(),
+            "V": self.V.clone(),
+            "g": [list(gk) for gk in self.g],
+            "is_zero": list(self.is_zero),
+            "is_valid": list(self.is_valid),
+            "tau": self.noise.tau.clone(),
+            "R2": self.R2.clone(),
+            "obj": self.obj,
+        }
+
+    def _restore_all(self, snap: dict) -> None:
+        self.L, self.F, self.L2, self.F2 = snap["L"], snap["F"], snap["L2"], snap["F2"]
+        self.KL, self.V = snap["KL"], snap["V"]
+        self.g = snap["g"]
+        self.is_zero, self.is_valid = snap["is_zero"], snap["is_valid"]
+        self.noise.tau, self.R2, self.obj = snap["tau"], snap["R2"], snap["obj"]
+        self._recompute_R()
+
+    # ------------------------------------------------------- one-factor update
+    def _side_args(self, k: int, n: int) -> tuple[Tensor, Tensor]:
+        """Normal-means data (x, s) for side n (0 = L, 1 = F) of factor k."""
+        nz = self.noise
+        if n == 0:
+            fv, f2, lv = self.F[:, k], self.F2[:, k], self.L[:, k]
+            ff = fv.square()
+            denom = torch.empty(self.N, dtype=self.dtype, device=self.device)
+            num = torch.empty_like(denom)
+            for r0, r1 in self.blocks:
+                Zb = self._Zb(r0, r1)
+                denom[r0:r1] = nz.wmatvec(Zb, r0, r1, f2)
+                num[r0:r1] = nz.wmatvec(self.R[r0:r1], r0, r1, fv) + lv[r0:r1] * nz.wmatvec(Zb, r0, r1, ff)
+        else:
+            lv, l2, fv = self.L[:, k], self.L2[:, k], self.F[:, k]
+            ll = lv.square()
+            denom = torch.zeros(self.P, dtype=self.dtype, device=self.device)
+            num = torch.zeros_like(denom)
+            for r0, r1 in self.blocks:
+                Zb = self._Zb(r0, r1)
+                denom += nz.wrmatvec(Zb, r0, r1, l2[r0:r1])
+                num += nz.wrmatvec(self.R[r0:r1], r0, r1, lv[r0:r1])
+                num += fv * nz.wrmatvec(Zb, r0, r1, ll[r0:r1])
+        pos = denom > 0
+        s2 = torch.where(pos, 1.0 / torch.where(pos, denom, torch.ones_like(denom)), torch.full_like(denom, math.inf))
+        x = torch.where(pos, num * s2, torch.zeros_like(num))
+        return x, s2.sqrt()
+
+    def _free_idx(self, k: int, n: int) -> Tensor | None:
+        """Indices of side n of factor k that are estimated (None = all)."""
+        fx = self.fix[k]
+        if fx is None or fx[0] != n:
+            return None
+        return torch.nonzero(~fx[1]).flatten()
+
+    def _all_fixed(self, k: int, n: int) -> bool:
+        fx = self.fix[k]
+        return fx is not None and fx[0] == n and bool(fx[1].all())
+
+    def _solve(self, k: int, n: int, warmstart: bool, output_lfsr: bool = False, fix_g: bool = False):
+        x, s = self._side_args(k, n)
+        idx = self._free_idx(k, n)
+        eb = self.ebnm[k][n]
+        if idx is not None:
+            x, s, eb = x[idx], s[idx], subset_prior(eb, idx)
+        g_init = self.g[k][n] if (warmstart or fix_g) else None
+        try:
+            res = eb(x, s, g_init=g_init, fix_g=fix_g, output_lfsr=output_lfsr)
+        except Exception:
+            if g_init is None or fix_g:
+                raise
+            res = eb(x, s, g_init=None, output_lfsr=output_lfsr)
+        return res, x, s, idx
+
+    def _update_side(self, k: int, n: int, warmstart: bool) -> None:
+        res, x, s, idx = self._solve(k, n, warmstart)
+        EF, EF2 = (self.L, self.L2) if n == 0 else (self.F, self.F2)
+        old = EF[:, k].clone()
+        if idx is None:
+            new, new2 = res.mean, res.mean2
+        else:
+            new, new2 = old.clone(), EF2[:, k].clone()
+            new[idx], new2[idx] = res.mean, res.mean2
+        # R changes by Z * (new - old) (other side)'
+        if n == 0:
+            self._rank1_R(new - old, self.F[:, k], -1.0)
+        else:
+            self._rank1_R(self.L[:, k], new - old, -1.0)
+        EF[:, k], EF2[:, k] = new, new2
+        self.KL[k, n] = res.log_lik - _nm_loglik(x, s, res.mean, res.mean2)
+        self.g[k][n] = res.g
+        if bool((new.abs() < _DBL_EPS).all()):
+            self._log(2, f"  factor {k + 1} is zero")
+            self.is_zero[k] = True
+
+    def _update_factor(self, k: int, warmstart: bool, update_tau: bool = True) -> None:
+        if self.is_zero[k]:
+            return
+        for n in (0, 1):
+            if not self.is_zero[k] and not self._all_fixed(k, n):
+                self._update_side(k, n, warmstart)
+        self.V[k] = self._variance_term(k)
+        if update_tau:
+            self._refresh_R2()
+            self._update_tau_and_obj()
+        self.is_valid[k] = True
+
+    # ------------------------------------------------------------- initialisation
+    def _resolve_ebnm(self, ebnm) -> list[EBNM]:
+        if isinstance(ebnm, (list, tuple)):
+            if len(ebnm) != 2:
+                raise ValueError("ebnm must be one prior or a pair (loadings prior, factors prior)")
+            return [get_prior(ebnm[0]), get_prior(ebnm[1])]
+        e = get_prior(ebnm)
+        return [e, e]
+
+    def _greedy_init(self, signs: list[int], tol: float | None = None, maxiter: int = 100, seed: int = 666):
+        """flashier's flash_greedy_init_default: rank-one alternating LS on the residual."""
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        dims = (self.N, self.P)
+        tol = 1.0 / max(dims) if tol is None else tol
+        EF = [
+            torch.randn(d, generator=gen, dtype=torch.float64).to(self.dtype).to(self.device) / math.sqrt(d)
+            for d in dims
+        ]
+        for n in (0, 1):
+            if signs[n] == 1:
+                EF[n] = EF[n].abs()
+            elif signs[n] == -1:
+                EF[n] = -EF[n].abs()
+        order = [n for n in (0, 1) if signs[n] == 0] + [n for n in (0, 1) if signs[n] != 0]
+
+        def normalize(v):
+            nv = v.norm()
+            return v / nv if nv > 0 else v
+
+        for _ in range(maxiter):
+            old = [normalize(e).clone() for e in EF]
+            for n in order:
+                if n == 0:
+                    num = torch.empty(self.N, dtype=self.dtype, device=self.device)
+                    den = torch.empty_like(num)
+                    fv = EF[1]
+                    for r0, r1 in self.blocks:
+                        num[r0:r1] = self.R[r0:r1] @ fv
+                        den[r0:r1] = self._Zb(r0, r1) @ fv.square()
+                else:
+                    num = torch.zeros(self.P, dtype=self.dtype, device=self.device)
+                    den = torch.zeros_like(num)
+                    lv = EF[0]
+                    for r0, r1 in self.blocks:
+                        num += self.R[r0:r1].T @ lv[r0:r1]
+                        den += self._Zb(r0, r1).T @ lv[r0:r1].square()
+                ok = den > 0
+                new = torch.where(ok, num / torch.where(ok, den, torch.ones_like(den)), torch.zeros_like(num))
+                if signs[n] == 1:
+                    new = new.clamp_min(0)
+                elif signs[n] == -1:
+                    new = new.clamp_max(0)
+                EF[n] = new
+            chg = max(float((normalize(e) - o).abs().max()) for e, o in zip(EF, old, strict=True))
+            if chg <= tol:
+                break
+        norms = [float(e.norm()) for e in EF]
+        if all(nv > 0 for nv in norms):
+            scale = math.sqrt(norms[0] * norms[1])
+            EF = [e / nv * scale for e, nv in zip(EF, norms, strict=True)]
+        else:
+            warnings.warn("The initialization failed to find a non-zero factor.", stacklevel=3)
+            EF = [torch.zeros_like(e) for e in EF]
+        return EF
+
+    # ================================================================== API
+    def greedy(
+        self,
+        Kmax: int = 1,
+        ebnm="point_normal",
+        maxiter: int = 500,
+        tol: float | None = None,
+        warmstart: bool = False,
+        init_seed: int = 666,
+    ) -> Flash:
+        """Add up to ``Kmax`` factors one at a time (flashier ``flash_greedy``)."""
+        tol = self.tol if tol is None else tol
+        pair = self._resolve_ebnm(ebnm)
+        signs = [pair[0].sign, pair[1].sign]
+        added = 0
+        t0 = time.perf_counter()
+        while added < Kmax:
+            prev_obj, prev_valid = self.obj, self.obj_valid()
+            snap_tau, snap_R2 = self.noise.tau.clone(), self.R2.clone()
+            l0, f0 = self._greedy_init(signs, seed=init_seed)
+            k = self._append(l0, f0, pair)
+            self._rank1_R(l0, f0, -1.0)
+            self._refresh_R2()
+            self._update_tau_and_obj()
+            it, conv = 0, math.inf
+            while conv > tol and it < maxiter and not self.is_zero[k]:
+                it += 1
+                snap = self._snapshot(k)
+                self._update_factor(k, warmstart=warmstart)
+                diff = self.obj - snap["obj"]
+                if snap["is_valid"] and diff < 0:
+                    self._log(2, f"  objective decreased by {diff:.3g}; keeping the previous iterate")
+                    self._restore(snap)
+                    break
+                conv = diff if snap["is_valid"] else math.inf
+                self._log(2, f"  factor {k + 1} iter {it}: ELBO {self.obj:.6f} (diff {conv:.3g})")
+            accepted = (not self.is_zero[k]) and (self.obj > prev_obj + tol or not prev_valid)
+            if accepted:
+                added += 1
+                self._log(1, f"factor {k + 1} added after {it} iterations: ELBO {self.obj:.4f}")
+                self.history.append({"step": "greedy", "k": k + 1, "iterations": it, "elbo": self.obj})
+            else:
+                self._rank1_R(self.L[:, k], self.F[:, k], 1.0)
+                self._drop([k])
+                self.noise.tau, self.R2, self.obj = snap_tau, snap_R2, prev_obj
+                self._log(1, f"factor {k + 1} did not increase the ELBO; greedy addition stops")
+                break
+        self._log(1, f"greedy: {added} factors added in {time.perf_counter() - t0:.1f} s")
+        return self
+
+    def backfit(
+        self,
+        kset=None,
+        extrapolate: bool = True,
+        warmstart: bool = True,
+        maxiter: int = 500,
+        tol: float | None = None,
+    ) -> Flash:
+        """Refit factors in turn until the ELBO converges (flashier ``flash_backfit``)."""
+        tol = self.tol if tol is None else tol
+        if self.K == 0:
+            return self
+        kset = list(range(self.K)) if kset is None else list(kset)
+        t0 = time.perf_counter()
+        it = 0
+        if not extrapolate:
+            conv = dict.fromkeys(kset, math.inf)
+            while it < maxiter and max(conv.values()) > tol:
+                it += 1
+                for k in kset:
+                    if self.is_zero[k]:
+                        conv[k] = 0.0
+                        continue
+                    snap = self._snapshot(k)
+                    valid_before = self.obj_valid()
+                    self._update_factor(k, warmstart=warmstart)
+                    if self.obj > snap["obj"] or not valid_before:
+                        conv[k] = self.obj - snap["obj"] if valid_before else math.inf
+                    else:
+                        self._log(2, f"  factor {k + 1}: ELBO decreased by {self.obj - snap['obj']:.3g}; reverted")
+                        self._restore(snap)
+                        conv[k] = 0.0
+                self._log(2, f"backfit iter {it}: ELBO {self.obj:.6f}")
+        else:
+            beta, b_inc, b_dec, b_max = 0.5 / 1.2, 1.2, 0.5, 2.0
+            old = self._snapshot_all()
+            conv = math.inf
+            while it < maxiter and conv > tol:
+                it += 1
+                cur = self._snapshot_all()
+                cur_valid = self.obj_valid()
+                self._extrapolate(old, beta)
+                self._update_kset(kset, warmstart)
+                if self.obj - cur["obj"] < tol:
+                    self._restore_all(cur)
+                    self._update_kset(kset, warmstart)
+                    beta *= b_dec
+                else:
+                    beta = min(beta * b_inc, b_max)
+                old = cur
+                conv = self.obj - cur["obj"] if (cur_valid and self.obj_valid()) else math.inf
+                self._log(2, f"backfit iter {it}: ELBO {self.obj:.6f} (diff {conv:.3g}, beta {beta:.3g})")
+        self._log(1, f"backfit: {it} iterations, ELBO {self.obj:.4f}, {time.perf_counter() - t0:.1f} s")
+        self.history.append({"step": "backfit", "iterations": it, "elbo": self.obj})
+        return self
+
+    def _update_kset(self, kset: list[int], warmstart: bool) -> None:
+        for k in kset:
+            if not self.is_zero[k]:
+                self._update_factor(k, warmstart=warmstart, update_tau=False)
+        self._refresh_R2()
+        self._update_tau_and_obj()
+
+    def _extrapolate(self, old: dict, beta: float) -> None:
+        """Move L, F, their second moments and tau along the last step (flashier extrapolate.f)."""
+        skip = torch.as_tensor(self.is_zero, device=self.device)
+
+        def ext(new, prev):
+            out = new + beta * (new - prev)
+            if bool(skip.any()):
+                out[:, skip] = new[:, skip]
+            return out
+
+        L, F = ext(self.L, old["L"]), ext(self.F, old["F"])
+        L2 = torch.maximum(ext(self.L2, old["L2"]), L.square() + 1e-10)
+        F2 = torch.maximum(ext(self.F2, old["F2"]), F.square() + 1e-10)
+        # Fixed entries keep their values.
+        for k, fx in enumerate(self.fix):
+            if fx is None:
+                continue
+            n, mask = fx
+            if n == 0:
+                L[mask, k], L2[mask, k] = self.L[mask, k], self.L2[mask, k]
+            else:
+                F[mask, k], F2[mask, k] = self.F[mask, k], self.F2[mask, k]
+        self.L, self.F, self.L2, self.F2 = L, F, L2, F2
+        if self.noise.estimate:
+            t = self.noise.tau
+            self.noise.tau = (t + beta * (t - old["tau"])).clamp_min(1e-10)
+        self._recompute_R()
+        for k in range(self.K):
+            self.V[k] = self._variance_term(k)
+        self._refresh_R2()
+
+    def nullcheck(self, kset=None, remove: bool = True, tol: float | None = None) -> Flash:
+        """Zero out factors that do not improve the ELBO (flashier ``flash_nullcheck``)."""
+        tol = self.tol if tol is None else tol
+        kset = list(range(self.K)) if kset is None else list(kset)
+        n_removed = 0
+        for k in kset:
+            if not self.is_valid[k] or self.is_zero[k]:
+                continue
+            snap = self._snapshot(k)
+            self._set_zero(k)
+            if self.obj - snap["obj"] >= -tol:
+                n_removed += 1
+                self._log(1, f"nullcheck: factor {k + 1} removed (ELBO change {self.obj - snap['obj']:.3g})")
+            else:
+                self._restore(snap)
+        if remove:
+            zero = [k for k in range(self.K) if self.is_zero[k]]
+            if zero:
+                for k in zero:
+                    self._rank1_R(self.L[:, k], self.F[:, k], 1.0)
+                self._drop(zero)
+                self._refresh_R2()
+                self._update_tau_and_obj()
+        self.history.append({"step": "nullcheck", "removed": n_removed, "elbo": self.obj})
+        return self
+
+    def _set_zero(self, k: int) -> None:
+        self._rank1_R(self.L[:, k], self.F[:, k], 1.0)
+        for M in (self.L, self.F, self.L2, self.F2):
+            M[:, k] = 0.0
+        self.KL[k] = 0.0
+        self.V[k] = 0.0
+        self.g[k] = [None, None]
+        self.is_zero[k] = True
+        self._refresh_R2()
+        self._update_tau_and_obj()
+
+    def factors_init(self, L, F, ebnm="point_normal") -> list[int]:
+        """Add factors with given initial values (flashier ``flash_factors_init``).
+
+        Returns the indices of the new factors. Their ELBO is not valid until
+        they have been updated (e.g. by :meth:`backfit`).
+        """
+        L = _as_tensor(L, self.dtype, self.device)
+        F = _as_tensor(F, self.dtype, self.device)
+        if L.ndim == 1:
+            L, F = L[:, None], F[:, None]
+        if L.shape[0] != self.N or F.shape[0] != self.P or L.shape[1] != F.shape[1]:
+            raise ValueError("L must be N x m and F must be P x m")
+        pair = self._resolve_ebnm(ebnm)
+        new = []
+        for j in range(L.shape[1]):
+            k = self._append(L[:, j], F[:, j], pair)
+            self.is_zero[k] = False
+            new.append(k)
+        self._recompute_R()
+        self._refresh_R2()
+        self._update_tau_and_obj()
+        return new
+
+    def factors_fix(self, kset, which_dim: str = "loadings", fixed_idx=None) -> Flash:
+        """Fix the loadings (L) or factors (F) of factors ``kset`` (flashier ``flash_factors_fix``).
+
+        ``fixed_idx`` selects the fixed entries (boolean vector or index list);
+        default all.
+        """
+        n = {"loadings": 0, "factors": 1}[which_dim]
+        dim = self.N if n == 0 else self.P
+        for k in kset:
+            if fixed_idx is None:
+                mask = torch.ones(dim, dtype=torch.bool, device=self.device)
+            else:
+                fi = torch.as_tensor(np.asarray(fixed_idx), device=self.device)
+                if fi.dtype == torch.bool:
+                    mask = fi.clone()
+                else:
+                    mask = torch.zeros(dim, dtype=torch.bool, device=self.device)
+                    mask[fi.long()] = True
+            if self.fix[k] is not None and self.fix[k][0] != n:
+                raise ValueError("a factor can only have fixed entries along one dimension")
+            self.fix[k] = (n, mask)
+            # Fixed entries have no posterior variance.
+            if n == 0:
+                self.L2[mask, k] = self.L[mask, k].square()
+            else:
+                self.F2[mask, k] = self.F[mask, k].square()
+        return self
+
+    def add_intercept(self, groups: bool = False, ebnm="normal", backfit: bool = True) -> list[int]:
+        """Add a fixed intercept (flashier ``flash_add_intercept(rowwise = TRUE)``).
+
+        The loadings are fixed at 1 and the gene vector (F) is estimated with
+        ``ebnm`` (default: normal prior). With ``groups=True`` there is one
+        intercept per row group (loadings = group indicator), e.g. one control
+        baseline per cell line.
+        """
+        if groups:
+            if self.row_groups is None:
+                raise ValueError("groups=True needs row_groups")
+            G = int(self.row_groups.max()) + 1
+            Lmat = torch.zeros(self.N, G, dtype=self.dtype, device=self.device)
+            Lmat[torch.arange(self.N, device=self.device), self.row_groups] = 1.0
+        else:
+            Lmat = torch.ones(self.N, 1, dtype=self.dtype, device=self.device)
+        Fmat = torch.zeros(self.P, Lmat.shape[1], dtype=self.dtype, device=self.device)
+        for j in range(Lmat.shape[1]):
+            rs = torch.zeros(self.P, dtype=self.dtype, device=self.device)
+            cnt = torch.zeros_like(rs)
+            for r0, r1 in self.blocks:
+                w = Lmat[r0:r1, j]
+                rs += self.R[r0:r1].T @ w
+                cnt += self._Zb(r0, r1).T @ w
+            Fmat[:, j] = torch.where(cnt > 0, rs / cnt.clamp_min(1), torch.zeros_like(rs))
+        ks = self.factors_init(Lmat, Fmat, ebnm=ebnm)
+        self.factors_fix(ks, "loadings")
+        if backfit:
+            self.backfit(kset=ks)
+        return ks
+
+    # ----------------------------------------------------------------- output
+    def result(self, lfsr: bool = True) -> FlashResult:
+        """Collect posterior summaries (flashier's wrap-up)."""
+
+        def np64(t):
+            return t.detach().to("cpu", torch.float64).numpy()
+
+        L, F = np64(self.L), np64(self.F)
+        L_psd = np.sqrt(np.clip(np64(self.L2) - L**2, 0, None))
+        F_psd = np.sqrt(np.clip(np64(self.F2) - F**2, 0, None))
+        L_lfsr = F_lfsr = None
+        if lfsr and self.K:
+            L_lfsr = np.full((self.N, self.K), np.nan)
+            F_lfsr = np.full((self.P, self.K), np.nan)
+            for k in range(self.K):
+                if self.is_zero[k]:
+                    continue
+                for n, out in ((0, L_lfsr), (1, F_lfsr)):
+                    if self._all_fixed(k, n) or self.g[k][n] is None:
+                        continue
+                    res, _, _, idx = self._solve(k, n, warmstart=True, output_lfsr=True, fix_g=True)
+                    vals = np64(res.lfsr)
+                    if idx is None:
+                        out[:, k] = vals
+                    else:
+                        out[np64(idx).astype(int), k] = vals
+        # PVE (flashier calc.pve).
+        Sk = np64(self.L2.sum(0)) * np64(self.F2.sum(0))
+        Sk[np.asarray(self.is_zero, dtype=bool)] = 0.0
+        if self.noise.kind == "full":
+            t = self.noise.tau
+            var_tau = float(torch.where(self.Z, 1.0 / torch.where(self.Z, t, 1.0), 0.0).sum(dtype=torch.float64))
+        else:
+            var_tau = self.noise.var_from_tau()
+        pve = Sk / (Sk.sum() + var_tau) if self.K else np.zeros(0)
+        rsd = self.noise.residual_sd()
+        fixed = []
+        for fx in self.fix:
+            fixed.append(None if fx is None else ("loadings" if fx[0] == 0 else "factors", np64(fx[1]).astype(bool)))
+        return FlashResult(
+            n_factors=self.K,
+            elbo=self.obj,
+            L_pm=L,
+            F_pm=F,
+            L_psd=L_psd,
+            F_psd=F_psd,
+            L_lfsr=L_lfsr,
+            F_lfsr=F_lfsr,
+            pve=pve,
+            residuals_sd=None if rsd is None else np64(rsd),
+            fitted_g=[list(gk) for gk in self.g],
+            fixed=fixed,
+            history=list(self.history),
+        )
+
+
+def flash(
+    data,
+    S=None,
+    ebnm="point_normal",
+    var_type: int | str | None = 0,
+    greedy_Kmax: int = 50,
+    backfit: bool = False,
+    nullcheck: bool = True,
+    row_groups=None,
+    verbose: int = 1,
+    **kwargs,
+) -> FlashResult:
+    """One-call interface mirroring flashier's ``flash()``."""
+    fl = Flash(data, S=S, var_type=var_type, row_groups=row_groups, verbose=verbose, **kwargs)
+    fl.greedy(Kmax=greedy_Kmax, ebnm=ebnm)
+    if backfit:
+        fl.backfit()
+    if nullcheck:
+        fl.nullcheck()
+    return fl.result()
+
+
+__all__ = ["Flash", "FlashResult", "flash", "GroupPrior"]

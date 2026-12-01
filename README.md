@@ -144,6 +144,27 @@ in the covariate matrix and use `emdn` or `spiked_emdn`.
 See the [HMM prior guide](docs/source/hmm_priors.rst) for the fSuSiE model,
 controls, direct EBNM calls, and numerical validation.
 
+## flashier-style fits on the GPU
+
+`cebmf_torch.flash` reimplements the R package
+[flashier](https://github.com/willwerscheid/flashier): greedy addition of
+factors, backfitting with extrapolation, the null check, fixed factors and
+intercepts, with flashier's ELBO, so results can be compared with flashier
+directly. It adds a residual variance per (row group, column) and per-group
+priors for stacked data sets.
+
+```python
+from cebmf_torch.flash import Flash
+
+fl = Flash(Y, var_type=2)                      # NaN = missing; variance per column
+fl.add_intercept()
+fl.greedy(Kmax=50, ebnm="point_laplace").backfit().nullcheck()
+res = fl.result()                              # L_pm, F_pm, L_psd, F_psd, L_lfsr, F_lfsr, pve, elbo
+```
+
+See the [flash guide](docs/source/flash.rst) for priors, variance structures
+and stacked data.
+
 ## Notes & Tips
 
 - All computations run on the device of your input tensors (CPU or GPU).
