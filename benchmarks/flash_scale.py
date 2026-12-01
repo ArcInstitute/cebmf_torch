@@ -49,13 +49,16 @@ def main():
     ap.add_argument("--dtype", default="float64", choices=["float32", "float64"])
     ap.add_argument("--prior", default="point_laplace")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--device", default="cuda", help="cuda (default; fails without a GPU) or cpu")
     a = ap.parse_args()
 
     t0 = time.perf_counter()
     Y, groups = simulate(a.groups, a.n_per_group, a.genes, a.true_k, a.missing, a.seed)
     out = {"N": Y.shape[0], "P": Y.shape[1], "observed": float(np.isfinite(Y).mean()), **vars(a)}
     out["simulate_s"] = time.perf_counter() - t0
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = a.device
+    if dev == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("No usable GPU (torch.cuda.is_available() is False); use --device cpu to run on the CPU")
     out["device"] = torch.cuda.get_device_name() if dev == "cuda" else "cpu"
     sync = torch.cuda.synchronize if dev == "cuda" else (lambda: None)
 

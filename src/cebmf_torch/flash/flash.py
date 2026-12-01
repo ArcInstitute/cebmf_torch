@@ -105,11 +105,19 @@ class Flash:
     dtype : torch.dtype
         float64 (default; the ELBO sums ~NP terms) or float32.
     device : str, torch.device or None
-        Defaults to CUDA when available.
+        Defaults to CUDA when available, else the CPU with a warning. Pass
+        ``"cuda"`` explicitly in GPU jobs so that a missing GPU is an error.
     block_elems : int
         Maximum entries per row block in N x P reductions (bounds temporaries).
+    ebnm_device : str, torch.device or None
+        Device for the prior (EBNM) fits; default: ``device``. Each fit works on
+        one vector of length N or P with many small operations, so for short
+        vectors the CPU can be faster than the GPU (fewer kernel launches).
     verbose : int
-        0 silent, 1 progress per factor / backfit milestone, 2 every iteration.
+        0 silent, 1 progress per factor and every ``progress_every`` seconds in
+        backfits, 2 every iteration.
+    progress_every : float
+        Seconds between backfit progress lines at ``verbose=1``.
     """
 
     # ------------------------------------------------------------------ setup
@@ -122,13 +130,27 @@ class Flash:
         dtype: torch.dtype = torch.float64,
         device=None,
         block_elems: int = 2**26,
+        ebnm_device=None,
         verbose: int = 1,
+        progress_every: float = 60.0,
     ):
         if device is None:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            if torch.cuda.is_available():
+                device = "cuda"
+            else:
+                # Silent CPU fallback can waste a GPU allocation (e.g. a torch build for a newer
+                # CUDA than the driver supports); say so. Pass device="cuda" to fail instead.
+                warnings.warn(
+                    "No usable GPU found (torch.cuda.is_available() is False); running on the CPU. "
+                    'Pass device="cuda" to make a missing GPU an error.',
+                    stacklevel=2,
+                )
+                device = "cpu"
         self.device = torch.device(device)
+        self.ebnm_device = self.device if ebnm_device is None else torch.device(ebnm_device)
         self.dtype = dtype
         self.verbose = verbose
+        self.progress_every = progress_every
 
         Y = _as_tensor(data, dtype, self.device)
         if Y.ndim != 2:
@@ -404,12 +426,19 @@ class Flash:
         if idx is not None:
             x, s, eb = x[idx], s[idx], subset_prior(eb, idx)
         g_init = self.g[k][n] if (warmstart or fix_g) else None
+        dev = self.ebnm_device
+        xe, se = (x, s) if dev == self.device else (x.to(dev), s.to(dev))
         try:
-            res = eb(x, s, g_init=g_init, fix_g=fix_g, output_lfsr=output_lfsr)
+            res = eb(xe, se, g_init=g_init, fix_g=fix_g, output_lfsr=output_lfsr)
         except Exception:
             if g_init is None or fix_g:
                 raise
-            res = eb(x, s, g_init=None, output_lfsr=output_lfsr)
+            res = eb(xe, se, g_init=None, output_lfsr=output_lfsr)
+        if dev != self.device:
+            res.mean, res.mean2 = res.mean.to(self.device), res.mean2.to(self.device)
+            res.log_lik = res.log_lik.to(self.device)
+            if res.lfsr is not None:
+                res.lfsr = res.lfsr.to(self.device)
         return res, x, s, idx
 
     def _update_side(self, k: int, n: int, warmstart: bool) -> None:
@@ -527,6 +556,7 @@ class Flash:
         added = 0
         t0 = time.perf_counter()
         while added < Kmax:
+            t_factor = time.perf_counter()
             prev_obj, prev_valid = self.obj, self.obj_valid()
             snap_tau, snap_R2 = self.noise.tau.clone(), self.R2.clone()
             l0, f0 = self._greedy_init(signs, seed=init_seed)
@@ -549,8 +579,11 @@ class Flash:
             accepted = (not self.is_zero[k]) and (self.obj > prev_obj + tol or not prev_valid)
             if accepted:
                 added += 1
-                self._log(1, f"factor {k + 1} added after {it} iterations: ELBO {self.obj:.4f}")
-                self.history.append({"step": "greedy", "k": k + 1, "iterations": it, "elbo": self.obj})
+                secs = time.perf_counter() - t_factor
+                self._log(1, f"factor {k + 1} added after {it} iterations ({secs:.1f} s): ELBO {self.obj:.4f}")
+                self.history.append(
+                    {"step": "greedy", "k": k + 1, "iterations": it, "elbo": self.obj, "seconds": secs}
+                )
             else:
                 self._rank1_R(self.L[:, k], self.F[:, k], 1.0)
                 self._drop([k])
@@ -574,7 +607,17 @@ class Flash:
             return self
         kset = list(range(self.K)) if kset is None else list(kset)
         t0 = time.perf_counter()
+        last = [t0]
+        start_obj = self.obj
         it = 0
+
+        def progress(msg: str) -> None:
+            now = time.perf_counter()
+            if self.verbose >= 2 or (self.verbose >= 1 and now - last[0] >= self.progress_every):
+                print(f"backfit iter {it} ({now - t0:.0f} s): ELBO {self.obj:.6f}, {msg}", flush=True)
+                last[0] = now
+
+        self._log(1, f"backfit: {len(kset)} factors, tol {tol:.3g}, maxiter {maxiter}")
         if not extrapolate:
             conv = dict.fromkeys(kset, math.inf)
             while it < maxiter and max(conv.values()) > tol:
@@ -592,7 +635,7 @@ class Flash:
                         self._log(2, f"  factor {k + 1}: ELBO decreased by {self.obj - snap['obj']:.3g}; reverted")
                         self._restore(snap)
                         conv[k] = 0.0
-                self._log(2, f"backfit iter {it}: ELBO {self.obj:.6f}")
+                progress(f"max change {max(conv.values()):.3g}")
         else:
             beta, b_inc, b_dec, b_max = 0.5 / 1.2, 1.2, 0.5, 2.0
             old = self._snapshot_all()
@@ -611,9 +654,12 @@ class Flash:
                     beta = min(beta * b_inc, b_max)
                 old = cur
                 conv = self.obj - cur["obj"] if (cur_valid and self.obj_valid()) else math.inf
-                self._log(2, f"backfit iter {it}: ELBO {self.obj:.6f} (diff {conv:.3g}, beta {beta:.3g})")
-        self._log(1, f"backfit: {it} iterations, ELBO {self.obj:.4f}, {time.perf_counter() - t0:.1f} s")
-        self.history.append({"step": "backfit", "iterations": it, "elbo": self.obj})
+                progress(f"change {conv:.3g} (tol {tol:.3g}), beta {beta:.3g}")
+        secs = time.perf_counter() - t0
+        self._log(1, f"backfit: {it} iterations, ELBO {self.obj:.4f} ({self.obj - start_obj:+.4g}), {secs:.1f} s")
+        if it == maxiter:
+            self._log(1, f"backfit: reached maxiter = {maxiter} before converging")
+        self.history.append({"step": "backfit", "iterations": it, "elbo": self.obj, "seconds": secs})
         return self
 
     def _update_kset(self, kset: list[int], warmstart: bool) -> None:
