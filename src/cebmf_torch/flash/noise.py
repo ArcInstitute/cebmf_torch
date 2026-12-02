@@ -153,9 +153,9 @@ class Noise:
     # ------------------------------------------------------------- noisy noise
     def set_blocks(self, blocks: list[tuple[int, int]]) -> None:
         """Record the row blocks that lie within one group (``group_column`` cells)."""
+        self.block_group = {}
         if self.row_groups is None:
             return
-        self.block_group = {}
         for r0, r1 in blocks:
             g = self.row_groups[r0:r1]
             if bool((g == g[0]).all()):
@@ -213,47 +213,71 @@ class Noise:
             out.scatter_reduce_(0, idx, Mb, reduce="amax")
 
     # ------------------------------------------------------------- weighting
-    def wmatvec(self, M: Tensor, r0: int, r1: int, v: Tensor, tau: Tensor | None = None) -> Tensor:
-        """sum_j tau_ij M_ij v_j for the rows r0:r1 of a block ``M``."""
-        t = self.tau if tau is None else tau
-        k = self.kind
-        if k == "noisy":
-            return (M * self.block_tau(r0, r1, t)) @ v
-        if k == "constant":
-            return t * (M @ v)
-        if k == "row":
-            return t[r0:r1] * (M @ v)
-        if k == "column":
-            return M @ (t * v)
-        if k == "group_column":
-            g = self.row_groups[r0:r1]
-            return (M @ (t * v[None, :]).T).gather(1, g[:, None]).squeeze(1)
-        if k == "kronecker":
-            t1, t2 = self.split(t)
-            return t1[r0:r1] * (M @ (t2 * v))
-        return (M * t[r0:r1]) @ v
+    def wmatmat(self, M: Tensor, r0: int, r1: int, V: Tensor, T: Tensor | None = None) -> Tensor:
+        """sum_j tau_ij M_ij V_jm for the rows r0:r1 of a block ``M`` (V: P x m; result n_b x m).
 
-    def wrmatvec(self, M: Tensor, r0: int, r1: int, u: Tensor, tau: Tensor | None = None) -> Tensor:
-        """sum_i tau_ij M_ij u_i over the rows r0:r1 (u is the block's slice)."""
-        t = self.tau if tau is None else tau
+        For ``noisy`` noise, ``T`` are the block's precisions (default: computed here).
+        """
+        t = self.tau
         k = self.kind
         if k == "noisy":
-            return (M * self.block_tau(r0, r1, t)).T @ u
+            return (M * (self.block_tau(r0, r1) if T is None else T)) @ V
         if k == "constant":
-            return t * (M.T @ u)
+            return t * (M @ V)
         if k == "row":
-            return M.T @ (t[r0:r1] * u)
+            return t[r0:r1, None] * (M @ V)
         if k == "column":
-            return t * (M.T @ u)
+            return M @ (t[:, None] * V)
         if k == "group_column":
-            g = self.row_groups[r0:r1]
-            onehot = torch.zeros(r1 - r0, self.G, dtype=M.dtype, device=M.device)
-            onehot.scatter_(1, g[:, None], u[:, None])
-            return (t * (onehot.T @ M)).sum(0)
+            g = self.block_group.get((r0, r1))
+            if g is not None:
+                return M @ (t[g][:, None] * V)
+            m = V.shape[1]
+            # (P, G * m): column (g, m) holds tau_g * V_m.
+            TV = (t.T[:, :, None] * V[:, None, :]).reshape(self.P, self.G * m)
+            out = (M @ TV).reshape(r1 - r0, self.G, m)
+            gi = self.row_groups[r0:r1]
+            return out[torch.arange(r1 - r0, device=M.device), gi]
         if k == "kronecker":
             t1, t2 = self.split(t)
-            return t2 * (M.T @ (t1[r0:r1] * u))
-        return (M * t[r0:r1]).T @ u
+            return t1[r0:r1, None] * (M @ (t2[:, None] * V))
+        return (M * t[r0:r1]) @ V
+
+    def wrmatmat(self, M: Tensor, r0: int, r1: int, U: Tensor, T: Tensor | None = None) -> Tensor:
+        """sum_i tau_ij M_ij U_im over the rows r0:r1 (U: the block's n_b x m slice; result P x m)."""
+        t = self.tau
+        k = self.kind
+        if k == "noisy":
+            return (M * (self.block_tau(r0, r1) if T is None else T)).T @ U
+        if k == "constant":
+            return t * (M.T @ U)
+        if k == "row":
+            return M.T @ (t[r0:r1, None] * U)
+        if k == "column":
+            return t[:, None] * (M.T @ U)
+        if k == "group_column":
+            g = self.block_group.get((r0, r1))
+            if g is not None:
+                return t[g][:, None] * (M.T @ U)
+            m = U.shape[1]
+            gi = self.row_groups[r0:r1]
+            # (n_b, G * m): row i holds U_i in the columns of its group.
+            X = torch.zeros(r1 - r0, self.G, m, dtype=M.dtype, device=M.device)
+            X[torch.arange(r1 - r0, device=M.device), gi] = U
+            Y = (M.T @ X.reshape(r1 - r0, self.G * m)).reshape(self.P, self.G, m)
+            return (Y * t.T[:, :, None]).sum(1)
+        if k == "kronecker":
+            t1, t2 = self.split(t)
+            return t2[:, None] * (M.T @ (t1[r0:r1, None] * U))
+        return (M * t[r0:r1]).T @ U
+
+    def wmatvec(self, M: Tensor, r0: int, r1: int, v: Tensor) -> Tensor:
+        """sum_j tau_ij M_ij v_j for the rows r0:r1 of a block ``M``."""
+        return self.wmatmat(M, r0, r1, v[:, None])[:, 0]
+
+    def wrmatvec(self, M: Tensor, r0: int, r1: int, u: Tensor) -> Tensor:
+        """sum_i tau_ij M_ij u_i over the rows r0:r1 (u is the block's slice)."""
+        return self.wrmatmat(M, r0, r1, u[:, None])[:, 0]
 
     # ------------------------------------------------------------ statistics
     def add_sq(self, out: Tensor, Rb: Tensor, r0: int, r1: int) -> None:
@@ -272,24 +296,33 @@ class Noise:
         else:
             out += (Rb.square() * self.tau[r0:r1]).sum(dtype=torch.float64)
 
-    def add_outer(self, out: Tensor, Zb: Tensor, r0: int, r1: int, a: Tensor, b: Tensor) -> None:
-        """Accumulate per-cell sums of Z_ij a_i b_j (a: block slice, b: (P,))."""
+    def add_outer(self, out: Tensor, Zb: Tensor, r0: int, r1: int, A: Tensor, B: Tensor) -> None:
+        """Accumulate per-cell sums of Z_ij A_im B_jm into ``out[m]`` for each column m
+        (A: the block's n_b x m slice, B: P x m; ``out`` has shape (m, *stat_shape)). One pass
+        over the block's mask for all m."""
         k = self.kind
-        if k == "constant":
-            out += (a @ (Zb @ b)).to(torch.float64)
-        elif k == "row":
-            out[r0:r1] += (a * (Zb @ b)).to(torch.float64)
-        elif k == "column":
-            out += ((Zb.T @ a) * b).to(torch.float64)
-        elif k == "group_column":
-            g = self.row_groups[r0:r1]
-            onehot = torch.zeros(r1 - r0, self.G, dtype=Zb.dtype, device=Zb.device)
-            onehot.scatter_(1, g[:, None], a[:, None])
-            out += ((onehot.T @ Zb) * b[None, :]).to(torch.float64)
-        elif k in ("kronecker", "noisy"):
+        f64 = torch.float64
+        if k in ("kronecker", "noisy"):
             return
+        if k == "constant":
+            out += ((Zb @ B) * A).sum(0, dtype=f64)
+        elif k == "row":
+            out[:, r0:r1] += (A * (Zb @ B)).T.to(f64)
+        elif k == "column":
+            out += ((Zb.T @ A) * B).T.to(f64)
+        elif k == "group_column":
+            g = self.block_group.get((r0, r1))
+            if g is not None:
+                out[:, g] += ((Zb.T @ A) * B).T.to(f64)
+                return
+            m = A.shape[1]
+            gi = self.row_groups[r0:r1]
+            X = torch.zeros(r1 - r0, self.G, m, dtype=Zb.dtype, device=Zb.device)
+            X[torch.arange(r1 - r0, device=Zb.device), gi] = A
+            Y = (Zb.T @ X.reshape(r1 - r0, self.G * m)).reshape(self.P, self.G, m)
+            out += (Y * B[:, None, :]).permute(2, 1, 0).to(f64)
         else:
-            out += (a @ ((Zb * self.tau[r0:r1]) @ b)).to(torch.float64)
+            out += (((Zb * self.tau[r0:r1]) @ B) * A).sum(0, dtype=f64)
 
     def add_counts(self, out: Tensor, Zb: Tensor, r0: int, r1: int) -> None:
         k = self.cells

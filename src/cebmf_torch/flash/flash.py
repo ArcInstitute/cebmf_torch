@@ -37,6 +37,7 @@ import torch
 from torch import Tensor
 
 from .ebnm import EBNM, GroupPrior, get_prior, subset_prior
+from .mask import ColumnMask
 from .noise import Noise
 
 _LOG_2PI = math.log(2.0 * math.pi)
@@ -119,9 +120,24 @@ class Flash:
     block_elems : int
         Maximum entries per row block in N x P reductions (bounds temporaries).
     cache_mask : bool
-        Keep the observed-entry mask as a float N x P matrix (default). This costs one more
-        N x P array but avoids converting the boolean mask block by block every time it
+        Keep the observed-entry mask as a float N x P matrix (default; only for row blocks
+        without a column structure, see ``structured_mask``). This costs one more N x P array but
+        avoids converting the boolean mask block by block every time it
         enters a product (about a quarter of the GPU time of a greedy iteration otherwise).
+    structured_mask : bool
+        Use the column structure of the observed-entry mask where a row block has one (default):
+        when the rows of a block share their missing columns apart from at most 1% of the
+        block's entries (e.g. the genes not expressed in one cell line, plus each construct's
+        own target gene), products with the mask and masked rank updates use the column
+        pattern and the list of exceptions instead of an N x P mask (see
+        :class:`~cebmf_torch.flash.mask.ColumnMask`); no float mask is kept for such blocks.
+        Results are the same up to rounding.
+    cache_precision : bool
+        Noisy variance (known S plus an estimated variance) only: keep the precisions
+        1 / (S^2 + sigma^2) as an N x P matrix between updates of sigma^2 (default), instead of
+        recomputing them block by block for every factor side. Costs one more N x P array; on
+        a GPU, the cache is turned off with a warning when that array would not fit (with
+        headroom) when it is first needed.
     ebnm_device : str, torch.device or None
         Device for the prior (EBNM) fits; default: ``device``. Each fit works on
         one vector of length N or P with many small operations, so for short
@@ -144,6 +160,8 @@ class Flash:
         device=None,
         block_elems: int = 2**26,
         cache_mask: bool = True,
+        cache_precision: bool = True,
+        structured_mask: bool = True,
         ebnm_device=None,
         verbose: int = 1,
         progress_every: float = 60.0,
@@ -231,7 +249,10 @@ class Flash:
                 if bool((bad & Z).any()):
                     warnings.warn("Entries with non-finite or non-positive S are treated as missing.", stacklevel=2)
                 Z = Z & ~bad
-                S2 = torch.where(Z, torch.where(Z, S_t, torch.ones_like(S_t)).square(), math.inf)
+                del bad
+                # One N x P temporary: S_t may be the caller's tensor, so it is not changed in place.
+                S2 = S_t.square().masked_fill_(~Z, math.inf)
+                del S_t
                 self.noise = Noise(
                     "noisy",
                     self.N,
@@ -257,10 +278,13 @@ class Flash:
                 if bool((bad & Z).any()):
                     warnings.warn("Entries with non-finite or non-positive S are treated as missing.", stacklevel=2)
                 Z = Z & ~bad
-                tau = torch.where(Z, 1.0 / torch.where(Z, S_t, torch.ones_like(S_t)).square(), torch.zeros_like(S_t))
+                del bad
+                tau = S_t.square().reciprocal_().masked_fill_(~Z, 0.0)
             else:
                 raise ValueError("S must be a scalar, a vector of length N or P, or an N x P matrix")
+            del S_t
             self.noise = Noise(kind, self.N, self.P, estimate=False, dtype=dtype, device=self.device, tau=tau)
+            del tau  # Noise keeps its own copy
         else:
             if vt is None:
                 raise ValueError("var_type=None needs S")
@@ -268,12 +292,12 @@ class Flash:
                 vt, self.N, self.P, estimate=True, dtype=dtype, device=self.device, row_groups=self.row_groups
             )
 
-        self.Y = torch.where(Z, Y, torch.zeros_like(Y))
+        self.Y = Y.masked_fill(~Z, 0.0)
         self.Z = Z
-        self.Zf = Z.to(dtype) if cache_mask else None  # float copy of the mask (see cache_mask)
         self.any_missing = not bool(Z.all())
         del Y
 
+        self.block_elems = block_elems
         br = max(1, min(self.N, block_elems // max(self.P, 1)))
         self.blocks = [(r0, min(r0 + br, self.N)) for r0 in range(0, self.N, br)]
         if self.noise.cells == "group_column":
@@ -287,6 +311,15 @@ class Flash:
                     (r0, min(r0 + br, int(e))) for s0, e in zip(starts, ends, strict=True) for r0 in range(s0, e, br)
                 ]
             self.noise.set_blocks(self.blocks)
+        # Per block: a ColumnMask (structured mask), a float copy of the mask (cache_mask) or None.
+        self.mask_blocks: dict[tuple[int, int], ColumnMask | Tensor | None] = {}
+        for r0, r1 in self.blocks:
+            m = None
+            if structured_mask and self.noise.kind != "full":
+                m = ColumnMask.detect(Z[r0:r1], dtype)
+            if m is None and cache_mask:
+                m = Z[r0:r1].to(dtype)
+            self.mask_blocks[(r0, r1)] = m
 
         # Factor state.
         self.K = 0
@@ -312,6 +345,12 @@ class Flash:
         self.noisy = self.noise.kind == "noisy"
         self.track_W = self.kron or self.noisy
         self._noisy_scale = None  # mean S^2 per cell (noisy noise; computed once)
+        # Noisy noise: precisions 1 / (S2 + sigma^2) (N x P), valid for the tau tensor _T_ref at
+        # version _T_ver (see _Tb).
+        self.cache_precision = cache_precision and self.noisy
+        self.T: Tensor | None = None
+        self._T_ref: Tensor | None = None
+        self._T_ver = -1
         self.W = torch.zeros_like(self.Y) if self.track_W else None
         self.W_rec = [self.L.clone(), self.L.clone(), self.F.clone(), self.F.clone()]
         self.R2 = self.noise.zeros_stat()  # sum of R^2 per cell (tau-weighted for 'full')
@@ -319,7 +358,7 @@ class Flash:
         counts = torch.zeros(self.noise.count_shape, dtype=torch.float64, device=self.device)
         log_tau = None
         for r0, r1 in self.blocks:
-            self.noise.add_counts(counts, self._Zb(r0, r1), r0, r1)
+            self.noise.add_counts(counts, self.Z[r0:r1].to(dtype), r0, r1)
         if self.noise.kind == "full":
             log_tau = torch.where(self.Z, torch.log(torch.where(self.Z, self.noise.tau, 1.0)), 0.0).sum(
                 dtype=torch.float64
@@ -338,11 +377,26 @@ class Flash:
         if self.verbose >= level:
             print(msg, flush=True)
 
-    def _Zb(self, r0: int, r1: int) -> Tensor:
-        """The observed-entry mask of rows r0:r1 as floats."""
-        if self.Zf is not None:
-            return self.Zf[r0:r1]
-        return self.Z[r0:r1].to(self.dtype)
+    def _Zb(self, r0: int, r1: int) -> Tensor | ColumnMask:
+        """The observed-entry mask of the block r0:r1, as floats or as a ColumnMask (both
+        support ``Zb @ X`` and ``Zb.T @ U``)."""
+        m = self.mask_blocks.get((r0, r1))
+        return self.Z[r0:r1].to(self.dtype) if m is None else m
+
+    @property
+    def n_structured_blocks(self) -> int:
+        """Number of row blocks whose mask is used through its column structure."""
+        return sum(isinstance(m, ColumnMask) for m in self.mask_blocks.values())
+
+    def _masked_addmm_(self, Mb: Tensor, r0: int, r1: int, A: Tensor, B: Tensor, alpha: float) -> None:
+        """Mb += alpha * Z * (A B') for the block r0:r1 of a matrix that is 0 at missing entries
+        (A: the block's n_b x m slice, B: P x m)."""
+        m = self.mask_blocks.get((r0, r1))
+        if isinstance(m, ColumnMask):
+            m.addmm_(Mb, A, B, alpha)
+        else:
+            Mb.addmm_(A, B.T, alpha=alpha)
+            Mb.masked_fill_(~self.Z[r0:r1], 0.0)
 
     def _ER2(self) -> Tensor:
         return self.R2 + (self.V.sum(0) if self.K else 0.0)
@@ -355,15 +409,67 @@ class Flash:
 
     def _recompute_R(self) -> None:
         for r0, r1 in self.blocks:
-            Rb = self.Y[r0:r1] - self.L[r0:r1] @ self.F.T
-            self.R[r0:r1] = Rb.masked_fill_(~self.Z[r0:r1], 0.0)
+            m = self.mask_blocks.get((r0, r1))
+            if isinstance(m, ColumnMask):
+                m.sub_outer(self.Y[r0:r1], self.L[r0:r1], self.F, out=self.R[r0:r1])
+            else:
+                Rb = self.Y[r0:r1] - self.L[r0:r1] @ self.F.T
+                self.R[r0:r1] = Rb.masked_fill_(~self.Z[r0:r1], 0.0)
 
     def _rank1_R(self, lv: Tensor, fv: Tensor, alpha: float) -> None:
         """R += alpha * Z * (lv fv')."""
+        self._rank_R(lv[:, None], fv[:, None], alpha)
+
+    def _rank_R(self, A: Tensor, B: Tensor, alpha: float) -> None:
+        """R += alpha * Z * (A B') for A (N x m) and B (P x m): one pass over R."""
         for r0, r1 in self.blocks:
-            Rb = self.R[r0:r1]
-            Rb.addr_(lv[r0:r1], fv, alpha=alpha)
-            Rb.masked_fill_(~self.Z[r0:r1], 0.0)
+            self._masked_addmm_(self.R[r0:r1], r0, r1, A[r0:r1], B, alpha)
+
+    def _alloc_precision_cache(self) -> Tensor | None:
+        """Allocate the N x P precision buffer, or turn the cache off with a warning (returns None)
+        when it would leave too little GPU memory: less than max(10% of the GPU, 8 row blocks) for
+        temporaries and prior fits. Memory PyTorch has cached but not used counts as free."""
+        nbytes = self.Y.numel() * self.Y.element_size()
+        reason = None
+        if self.device.type == "cuda":
+            free, total = torch.cuda.mem_get_info(self.device)
+            free += torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
+            headroom = max(0.1 * total, 8 * self.block_elems * self.Y.element_size())
+            if nbytes + headroom > free:
+                gb = 2**30
+                reason = f"needs {nbytes / gb:.1f} GB plus {headroom / gb:.1f} GB headroom, {free / gb:.1f} GB free"
+        if reason is None:
+            try:
+                return torch.empty_like(self.Y)
+            except torch.cuda.OutOfMemoryError:
+                reason = "out of GPU memory"
+        warnings.warn(
+            f"cache_precision turned off ({reason}): precisions are recomputed for each factor side, "
+            "which is slower. Pass cache_precision=False to silence this warning.",
+            stacklevel=3,
+        )
+        self.cache_precision = False
+        return None
+
+    def _Tb(self, r0: int, r1: int) -> Tensor:
+        """Precisions 1 / (S2 + sigma^2) of the rows r0:r1 (noisy noise; 0 at missing entries).
+
+        With ``cache_precision``, all of them are kept in the N x P buffer T, rebuilt whenever
+        tau (sigma^2) is a different tensor, or was changed in place, since T was formed.
+        """
+        nz = self.noise
+        if not self.cache_precision:
+            return nz.block_tau(r0, r1)
+        t = nz.tau
+        if self._T_ref is not t or self._T_ver != t._version:
+            if self.T is None:
+                self.T = self._alloc_precision_cache()
+                if self.T is None:
+                    return nz.block_tau(r0, r1)
+            for b0, b1 in self.blocks:
+                torch.reciprocal(nz.S2[b0:b1] + nz.expand(t, b0, b1), out=self.T[b0:b1])
+            self._T_ref, self._T_ver = t, t._version
+        return self.T[r0:r1]
 
     def _variance_term(self, k: int) -> Tensor:
         """Per-cell sums of Z_ij Var(l_ik f_jk) = Z_ij (E[l^2] E[f^2] - E[l]^2 E[f]^2).
@@ -374,15 +480,31 @@ class Flash:
         if self.track_W:
             self._W_sync([k])
             return self.noise.zeros_stat()
-        l2, f2 = self.L2[:, k], self.F2[:, k]
-        ll, ff = self.L[:, k].square(), self.F[:, k].square()
-        out = self.noise.zeros_stat()
-        if bool(torch.equal(l2, ll)) and bool(torch.equal(f2, ff)):
+        return self._variance_terms([k])[0]
+
+    def _variance_terms(self, ks: list[int]) -> Tensor:
+        """Variance terms (see _variance_term) of the factors ks, (len(ks), *stat_shape), from one
+        pass over the mask: the products with [E[l^2], -E[l]^2] of all factors at once."""
+        out = torch.zeros((len(ks), *self.noise.stat_shape), dtype=torch.float64, device=self.device)
+        if not ks:
             return out
+        idx = torch.as_tensor(ks, dtype=torch.long, device=self.device)
+        l2, ll = self.L2[:, idx], self.L[:, idx].square()
+        f2, ff = self.F2[:, idx], self.F[:, idx].square()
+        # Factors without posterior variance (e.g. fixed intercepts) contribute nothing.
+        var = ~((l2 == ll).all(0) & (f2 == ff).all(0))
+        sel = torch.nonzero(var).flatten().tolist()
+        if not sel:
+            return out
+        if len(sel) < len(ks):
+            l2, ll, f2, ff = (M[:, sel] for M in (l2, ll, f2, ff))
+        m = len(sel)
+        A = torch.cat([l2, -ll], 1)
+        B = torch.cat([f2, ff], 1)
+        acc = torch.zeros((2 * m, *self.noise.stat_shape), dtype=torch.float64, device=self.device)
         for r0, r1 in self.blocks:
-            Zb = self._Zb(r0, r1)
-            self.noise.add_outer(out, Zb, r0, r1, l2[r0:r1], f2)
-            self.noise.add_outer(out, Zb, r0, r1, -ll[r0:r1], ff)
+            self.noise.add_outer(acc, self._Zb(r0, r1), r0, r1, A[r0:r1], B)
+        out[sel] = acc[:m] + acc[m:]
         return out
 
     def _data_loglik(self) -> Tensor:
@@ -506,11 +628,10 @@ class Flash:
 
     def _noisy_loglik(self) -> Tensor:
         """-1/2 sum over observed entries of log(2 pi / tau) + tau E[R^2] (flashier calc.obj)."""
-        nz = self.noise
         total = torch.zeros((), dtype=torch.float64, device=self.device)
         for r0, r1 in self.blocks:
             obs = self.Z[r0:r1]
-            tau = nz.block_tau(r0, r1)
+            tau = self._Tb(r0, r1)
             terms = _LOG_2PI - torch.log(torch.where(obs, tau, 1.0)) + tau * self._er2_block(r0, r1)
             total += torch.where(obs, terms, 0.0).sum(dtype=torch.float64)
         return -0.5 * total
@@ -531,9 +652,7 @@ class Flash:
         A = torch.cat([l2n, -lln, -l2o, llo], 1)
         B = torch.cat([f2n, ffn, f2o, ffo], 1)
         for r0, r1 in self.blocks:
-            Wb = self.W[r0:r1]
-            Wb.addmm_(A[r0:r1], B.T)
-            Wb.masked_fill_(~self.Z[r0:r1], 0.0)
+            self._masked_addmm_(self.W[r0:r1], r0, r1, A[r0:r1], B, 1.0)
         for c, r in zip(cur, self.W_rec, strict=True):
             r[:, idx] = c[:, idx]
 
@@ -544,7 +663,11 @@ class Flash:
         A = torch.cat([cur[0], -cur[1]], 1)
         B = torch.cat([cur[2], cur[3]], 1)
         for r0, r1 in self.blocks:
-            self.W[r0:r1] = (A[r0:r1] @ B.T).masked_fill_(~self.Z[r0:r1], 0.0)
+            m = self.mask_blocks.get((r0, r1))
+            if isinstance(m, ColumnMask):
+                m.mm(A[r0:r1], B, out=self.W[r0:r1])
+            else:
+                self.W[r0:r1] = (A[r0:r1] @ B.T).masked_fill_(~self.Z[r0:r1], 0.0)
 
     def _kron_estimate_tau(self, tol: float | None = None, maxiter: int = 100) -> None:
         """flashier estimate.kronecker.tau: alternate tau1 = n_i / sum_j tau2_j E[R_ij^2] and
@@ -639,8 +762,8 @@ class Flash:
 
     def _restore(self, snap: dict) -> None:
         k = snap["k"]
-        self._rank1_R(self.L[:, k], self.F[:, k], 1.0)
-        self._rank1_R(snap["l"], snap["f"], -1.0)
+        # R += Z * (l f' - l_snap f_snap')
+        self._rank_R(torch.stack([self.L[:, k], -snap["l"]], 1), torch.stack([self.F[:, k], snap["f"]], 1), 1.0)
         self.L[:, k], self.F[:, k] = snap["l"], snap["f"]
         self.L2[:, k], self.F2[:, k] = snap["l2"], snap["f2"]
         self.KL[k], self.V[k] = snap["KL"], snap["V"]
@@ -677,58 +800,53 @@ class Flash:
             self._W_rebuild()
 
     # ------------------------------------------------------- one-factor update
-    def _side_args(self, k: int, n: int) -> tuple[Tensor, Tensor]:
-        """Normal-means data (x, s) for side n (0 = L, 1 = F) of factor k."""
-        nz = self.noise
-        if self.noisy:
-            denom, num = self._side_sums_noisy(k, n)
-        elif n == 0:
-            fv, f2, lv = self.F[:, k], self.F2[:, k], self.L[:, k]
-            ff = fv.square()
-            denom = torch.empty(self.N, dtype=self.dtype, device=self.device)
-            num = torch.empty_like(denom)
-            for r0, r1 in self.blocks:
-                Zb = self._Zb(r0, r1)
-                denom[r0:r1] = nz.wmatvec(Zb, r0, r1, f2)
-                num[r0:r1] = nz.wmatvec(self.R[r0:r1], r0, r1, fv) + lv[r0:r1] * nz.wmatvec(Zb, r0, r1, ff)
-        else:
-            lv, l2, fv = self.L[:, k], self.L2[:, k], self.F[:, k]
-            ll = lv.square()
-            denom = torch.zeros(self.P, dtype=self.dtype, device=self.device)
-            num = torch.zeros_like(denom)
-            for r0, r1 in self.blocks:
-                Zb = self._Zb(r0, r1)
-                denom += nz.wrmatvec(Zb, r0, r1, l2[r0:r1])
-                num += nz.wrmatvec(self.R[r0:r1], r0, r1, lv[r0:r1])
-                num += fv * nz.wrmatvec(Zb, r0, r1, ll[r0:r1])
-        return self._nm_data(num, denom)
+    def _side_args(self, k: int, n: int, other_R: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        """Normal-means data (x, s) for side n (0 = L, 1 = F) of factor k.
 
-    def _side_sums_noisy(self, k: int, n: int) -> tuple[Tensor, Tensor]:
-        """Side sums for noisy noise, forming each block's precisions T = 1 / (S2 + sigma^2) once
-        (T is 0 at missing entries, so no mask is needed): denom = T E[other^2],
-        num = (T * R) E[other] + E[this] (T E[other]^2)."""
+        With weights tau_ij (0 at missing entries), "this" the side being updated and "other"
+        the other side: denom = sum tau E[other^2] and num = sum tau (R + this other_R') E[other],
+        i.e. sum tau R E[other] + E[this] sum tau E[other] other_R. Here other_R is the value of
+        the other side that R currently reflects (default: its current value). It lets
+        _update_factor update the F side from an R that does not yet include the new L
+        (R_new + l_new f' = R_old + l_old f'), and then update R once for both sides.
+        """
         nz = self.noise
+        noisy = self.noisy
         if n == 0:
-            fv, f2, lv = self.F[:, k], self.F2[:, k], self.L[:, k]
-            V = torch.stack([f2, fv.square()], 1)
+            this, other, other2 = self.L[:, k], self.F[:, k], self.F2[:, k]
+        else:
+            this, other, other2 = self.F[:, k], self.L[:, k], self.L2[:, k]
+        cross = other.square() if other_R is None else other * other_R
+        V = torch.stack([other2, cross], 1)
+        if n == 0:
             denom = torch.empty(self.N, dtype=self.dtype, device=self.device)
             num = torch.empty_like(denom)
             for r0, r1 in self.blocks:
-                T = nz.block_tau(r0, r1)
-                TV = T @ V
-                denom[r0:r1] = TV[:, 0]
-                num[r0:r1] = (T * self.R[r0:r1]) @ fv + lv[r0:r1] * TV[:, 1]
+                Rb = self.R[r0:r1]
+                if noisy:
+                    T = self._Tb(r0, r1)
+                    ZV = T @ V  # T is 0 at missing entries: it is its own mask
+                    RV = (T * Rb) @ other
+                else:
+                    ZV = nz.wmatmat(self._Zb(r0, r1), r0, r1, V)
+                    RV = nz.wmatvec(Rb, r0, r1, other)
+                denom[r0:r1] = ZV[:, 0]
+                num[r0:r1] = RV + this[r0:r1] * ZV[:, 1]
         else:
-            lv, l2, fv = self.L[:, k], self.L2[:, k], self.F[:, k]
-            U = torch.stack([l2, lv.square()], 1)
-            denom = torch.zeros(self.P, dtype=self.dtype, device=self.device)
-            num = torch.zeros_like(denom)
+            ZV = torch.zeros(self.P, 2, dtype=self.dtype, device=self.device)
+            num = torch.zeros(self.P, dtype=self.dtype, device=self.device)
             for r0, r1 in self.blocks:
-                T = nz.block_tau(r0, r1)
-                TU = T.T @ U[r0:r1]
-                denom += TU[:, 0]
-                num += (T * self.R[r0:r1]).T @ lv[r0:r1] + fv * TU[:, 1]
-        return denom, num
+                Rb = self.R[r0:r1]
+                if noisy:
+                    T = self._Tb(r0, r1)
+                    ZV += T.T @ V[r0:r1]
+                    num += (T * Rb).T @ other[r0:r1]
+                else:
+                    ZV += nz.wrmatmat(self._Zb(r0, r1), r0, r1, V[r0:r1])
+                    num += nz.wrmatvec(Rb, r0, r1, other[r0:r1])
+            denom = ZV[:, 0]
+            num += this * ZV[:, 1]
+        return self._nm_data(num, denom)
 
     @staticmethod
     def _nm_data(num: Tensor, denom: Tensor) -> tuple[Tensor, Tensor]:
@@ -749,8 +867,16 @@ class Flash:
         fx = self.fix[k]
         return fx is not None and fx[0] == n and bool(fx[1].all())
 
-    def _solve(self, k: int, n: int, warmstart: bool, output_lfsr: bool = False, fix_g: bool = False):
-        x, s = self._side_args(k, n)
+    def _solve(
+        self,
+        k: int,
+        n: int,
+        warmstart: bool,
+        output_lfsr: bool = False,
+        fix_g: bool = False,
+        other_R: Tensor | None = None,
+    ):
+        x, s = self._side_args(k, n, other_R)
         idx = self._free_idx(k, n)
         eb = self.ebnm[k][n]
         if idx is not None:
@@ -771,20 +897,16 @@ class Flash:
                 res.lfsr = res.lfsr.to(self.device)
         return res, x, s, idx
 
-    def _update_side(self, k: int, n: int, warmstart: bool) -> None:
-        res, x, s, idx = self._solve(k, n, warmstart)
+    def _update_side(self, k: int, n: int, warmstart: bool, other_R: Tensor | None = None) -> None:
+        """Update side n of factor k. R is not changed (see _update_factor); other_R is the value
+        of the other side that R reflects (see _side_args)."""
+        res, x, s, idx = self._solve(k, n, warmstart, other_R=other_R)
         EF, EF2 = (self.L, self.L2) if n == 0 else (self.F, self.F2)
-        old = EF[:, k].clone()
         if idx is None:
             new, new2 = res.mean, res.mean2
         else:
-            new, new2 = old.clone(), EF2[:, k].clone()
+            new, new2 = EF[:, k].clone(), EF2[:, k].clone()
             new[idx], new2[idx] = res.mean, res.mean2
-        # R changes by Z * (new - old) (other side)'
-        if n == 0:
-            self._rank1_R(new - old, self.F[:, k], -1.0)
-        else:
-            self._rank1_R(self.L[:, k], new - old, -1.0)
         EF[:, k], EF2[:, k] = new, new2
         self.KL[k, n] = res.log_lik - _nm_loglik(x, s, res.mean, res.mean2)
         self.g[k][n] = res.g
@@ -795,9 +917,13 @@ class Flash:
     def _update_factor(self, k: int, warmstart: bool, update_tau: bool = True) -> None:
         if self.is_zero[k]:
             return
+        l0, f0 = self.L[:, k].clone(), self.F[:, k].clone()  # the factor R reflects
         for n in (0, 1):
             if not self.is_zero[k] and not self._all_fixed(k, n):
-                self._update_side(k, n, warmstart)
+                self._update_side(k, n, warmstart, other_R=l0 if n == 1 else None)
+        # One pass over R for both sides: R -= Z * (l f' - l0 f0') = Z * ((l - l0) f0' + l (f - f0)').
+        lv, fv = self.L[:, k], self.F[:, k]
+        self._rank_R(torch.stack([lv - l0, lv], 1), torch.stack([f0, fv - f0], 1), -1.0)
         self.V[k] = self._variance_term(k)
         if update_tau:
             self._refresh_R2()
@@ -1058,8 +1184,7 @@ class Flash:
         if self.track_W:
             self._W_rebuild()
         else:
-            for k in range(self.K):
-                self.V[k] = self._variance_term(k)
+            self.V = self._variance_terms(list(range(self.K)))
         self._refresh_R2()
 
     def nullcheck(self, kset=None, remove: bool = True, tol: float | None = None) -> Flash:

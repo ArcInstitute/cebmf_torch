@@ -161,11 +161,26 @@ Computation
 -----------
 
 The engine keeps the data, the observed mask and the residual matrix
-:math:`R = Z \odot (Y - LF^\top)` on the device. A factor update changes
-:math:`R` by a rank-one term and costs O(NP), whatever the number of factors;
-sums over the N x P matrix are done in row blocks (``block_elems``) to bound
-temporary memory. Use ``dtype=torch.float64`` (default) when ELBO differences
-matter: flashier's convergence tolerance is :math:`\sqrt{\epsilon}\,NP`.
+:math:`R = Z \odot (Y - LF^\top)` on the device. A factor update costs O(NP),
+whatever the number of factors: the factor side statistics are computed from
+the current :math:`R` (the F side corrects for the new loadings, which are not
+yet in :math:`R`), and :math:`R` is then changed once, by a rank-two term, for
+both sides. Sums over the N x P matrix are done in row blocks
+(``block_elems``) to bound temporary memory; when the rows are sorted by group
+(e.g. stacked cell lines), blocks do not cross group boundaries. When the
+rows of a block share their missing columns (e.g. genes not expressed in a
+cell line), apart from at most 1% of the block's entries (e.g. each
+construct's own target gene), the block's mask is kept as that column pattern
+plus a list of exceptions (``structured_mask``, default): products with the
+mask and the masking of rank updates then cost O(P) plus the number of
+exceptions instead of a pass over the block. Two N x P caches trade memory
+for time and can be turned off: the float observed mask (``cache_mask``; only
+kept for blocks without a column structure) and, for noisy variance, the
+precisions
+:math:`1/(S^2 + \sigma^2)` between updates of :math:`\sigma^2`
+(``cache_precision``). Use ``dtype=torch.float64`` (default) when ELBO
+differences matter: flashier's convergence tolerance is
+:math:`\sqrt{\epsilon}\,NP`.
 
 Not implemented yet: tensors, low-rank or sparse data input, posterior
 samplers, noisy Kronecker variance, parallel backfits and timeouts.

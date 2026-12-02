@@ -13,6 +13,7 @@ import pytest
 import torch
 
 from cebmf_torch.flash import Flash, GroupPrior, get_prior
+from cebmf_torch.flash.mask import ColumnMask
 
 FIXTURES = Path(__file__).parent / "fixtures"
 EBNM_CASES = json.loads((FIXTURES / "ebnm_flash_reference.json").read_text())
@@ -518,7 +519,253 @@ def test_noisy_float32_matches_float64_with_small_S():
 def test_cache_mask_does_not_change_the_fit(var_type):
     Y, groups = _stacked(seed=9)
     kw = {"var_type": var_type, "row_groups": groups, "device": "cpu", "verbose": 0}
-    a = Flash(Y, **kw).greedy(Kmax=2).backfit(maxiter=3)
-    b = Flash(Y, cache_mask=False, **kw).greedy(Kmax=2).backfit(maxiter=3)
-    assert b.Zf is None and a.Zf is not None
+    a = Flash(Y, structured_mask=False, **kw).greedy(Kmax=2).backfit(maxiter=3)
+    b = Flash(Y, structured_mask=False, cache_mask=False, **kw).greedy(Kmax=2).backfit(maxiter=3)
+    assert all(m is None for m in b.mask_blocks.values())
+    assert all(isinstance(m, torch.Tensor) for m in a.mask_blocks.values())
     assert a.obj == pytest.approx(b.obj, abs=1e-8)
+
+
+# --------------------------------------------- batched products and deferred residual updates
+def _dense_tau(fl):
+    """The precision of every entry as an N x P matrix (0 at missing entries)."""
+    nz, N, P = fl.noise, fl.N, fl.P
+    t = nz.tau
+    if nz.kind == "noisy":
+        T = torch.cat([nz.block_tau(r0, r1) for r0, r1 in fl.blocks])
+    elif nz.kind == "kronecker":
+        T = torch.outer(t[:N], t[N:])
+    elif nz.kind == "group_column":
+        T = t[nz.row_groups]
+    elif nz.kind == "row":
+        T = t[:, None].expand(N, P)
+    elif nz.kind == "column":
+        T = t[None, :].expand(N, P)
+    elif nz.kind == "constant":
+        T = t.expand(N, P)
+    else:
+        T = t
+    return torch.where(fl.Z, T, 0.0)
+
+
+def _product_cases():
+    Y, groups = _stacked(seed=11)
+    S = np.random.default_rng(11).uniform(0.2, 0.6, size=Y.shape)
+    perm = np.random.default_rng(12).permutation(len(Y))
+    return {
+        "constant": {"data": Y, "var_type": 0},
+        "row": {"data": Y, "var_type": 1},
+        "column": {"data": Y, "var_type": 2},
+        "group_column": {"data": Y, "var_type": "group_column", "row_groups": groups},
+        "group_column_mixed": {"data": Y[perm], "var_type": "group_column", "row_groups": groups[perm]},
+        "kronecker": {"data": Y, "var_type": (1, 2)},
+        "full": {"data": Y, "S": S, "var_type": None},
+        "noisy": {"data": Y, "S": S, "var_type": "group_column", "row_groups": groups},
+    }
+
+
+@pytest.mark.parametrize("case", list(_product_cases()))
+def test_batched_weighted_products_match_dense(case):
+    """wmatmat, wrmatmat and add_outer equal products with the dense precision matrix, for blocks
+    within one row group and blocks that mix groups."""
+    fl = Flash(device="cpu", verbose=0, block_elems=1000, **_product_cases()[case])
+    nz = fl.noise
+    rng = np.random.default_rng(3)
+    nz.tau = torch.as_tensor(rng.uniform(0.5, 2.0, size=nz.tau.shape))
+    if case == "group_column_mixed":
+        assert any(b not in nz.block_group for b in fl.blocks)
+    T = _dense_tau(fl)
+    Zf = fl.Z.double()
+    R = torch.where(fl.Z, torch.as_tensor(rng.normal(size=(fl.N, fl.P))), 0.0)
+    V = torch.as_tensor(rng.normal(size=(fl.P, 3)))
+    U = torch.as_tensor(rng.normal(size=(fl.N, 3)))
+    got_r = torch.cat([nz.wmatmat(R[r0:r1], r0, r1, V) for r0, r1 in fl.blocks])
+    torch.testing.assert_close(got_r, (T * R) @ V)
+    got_c = sum(nz.wrmatmat(R[r0:r1], r0, r1, U[r0:r1]) for r0, r1 in fl.blocks)
+    torch.testing.assert_close(got_c, (T * R).T @ U)
+    if case in ("kronecker", "noisy"):
+        return
+    out = torch.zeros((3, *nz.stat_shape), dtype=torch.float64)
+    for r0, r1 in fl.blocks:
+        nz.add_outer(out, Zf[r0:r1], r0, r1, U[r0:r1], V)
+    for m in range(3):
+        cell = torch.zeros(nz.stat_shape, dtype=torch.float64)
+        for r0, r1 in fl.blocks:
+            nz.add_outer(cell[None], Zf[r0:r1], r0, r1, U[r0:r1, m : m + 1], V[:, m : m + 1])
+        torch.testing.assert_close(out[m], cell)
+    if case == "constant":
+        torch.testing.assert_close(out, ((Zf @ V) * U).sum(0))
+    elif case == "column":
+        torch.testing.assert_close(out, ((Zf.T @ U) * V).T)
+
+
+@pytest.mark.parametrize("case", ["column", "group_column_mixed", "kronecker", "full", "noisy"])
+def test_side_args_from_pending_residuals(case):
+    """F-side statistics from an R that still reflects the old L (other_R) equal those from the
+    updated R."""
+    fl = Flash(device="cpu", verbose=0, block_elems=1000, **_product_cases()[case])
+    fl.greedy(Kmax=2)
+    k = fl.K - 1
+    l_old = fl.L[:, k].clone()
+    fl.L[:, k] = l_old * 1.3 + 0.05
+    fl.L2[:, k] = fl.L[:, k].square() * 1.1
+    pending = fl._side_args(k, 1, other_R=l_old)
+    fl._rank1_R(fl.L[:, k] - l_old, fl.F[:, k], -1.0)
+    for a, b in zip(pending, fl._side_args(k, 1), strict=True):
+        torch.testing.assert_close(a, b)
+
+
+def test_variance_terms_batched_equal_per_factor():
+    Y, groups = _stacked(seed=13)
+    for rows in (np.arange(len(Y)), np.random.default_rng(1).permutation(len(Y))):
+        fl = Flash(Y[rows], var_type="group_column", row_groups=groups[rows], device="cpu", verbose=0, block_elems=900)
+        fl.add_intercept(groups=True)
+        fl.greedy(Kmax=3)
+        batched = fl._variance_terms(list(range(fl.K)))
+        for k in range(fl.K):
+            torch.testing.assert_close(batched[k], fl._variance_term(k))
+        # A factor without posterior variance is skipped and contributes 0.
+        fl.F2[:, 0] = fl.F[:, 0].square()
+        assert bool((fl._variance_terms([0, fl.K - 1])[0] == 0).all())
+
+
+def test_cache_precision_does_not_change_the_fit():
+    Y, groups = _stacked(seed=14)
+    S = np.random.default_rng(14).uniform(0.1, 0.4, size=Y.shape)
+    kw = {"S": S, "var_type": "group_column", "row_groups": groups, "device": "cpu", "verbose": 0}
+    a = Flash(Y, **kw)
+    b = Flash(Y, cache_precision=False, **kw)
+    for fl in (a, b):
+        fl.add_intercept(groups=True)
+        fl.greedy(Kmax=3).backfit(maxiter=10)
+    assert b.T is None and a.T is not None
+    assert a.obj == pytest.approx(b.obj, abs=1e-8)
+    # The cached precisions follow sigma^2, also after in-place changes.
+    a.noise.tau.mul_(1.5)
+    torch.testing.assert_close(a._Tb(0, a.N), torch.cat([a.noise.block_tau(r0, r1) for r0, r1 in a.blocks]))
+
+
+def test_precision_cache_falls_back_when_memory_is_short(monkeypatch):
+    """Without room for the N x P precision buffer, the cache turns itself off with a warning and
+    the fit is unchanged."""
+    Y, groups = _stacked(seed=15)
+    S = np.random.default_rng(15).uniform(0.1, 0.4, size=Y.shape)
+    kw = {"S": S, "var_type": "group_column", "row_groups": groups, "device": "cpu", "verbose": 0}
+    ref = Flash(Y, cache_precision=False, **kw).greedy(Kmax=2)
+    fl = Flash(Y, **kw)
+    real_empty_like = torch.empty_like
+
+    def oom(x, *args, **kw):
+        if x is fl.Y:
+            raise torch.cuda.OutOfMemoryError("test")
+        return real_empty_like(x, *args, **kw)
+
+    monkeypatch.setattr(torch, "empty_like", oom)
+    with pytest.warns(UserWarning, match="cache_precision turned off"):
+        fl.greedy(Kmax=2)
+    assert not fl.cache_precision and fl.T is None
+    assert fl.obj == pytest.approx(ref.obj, abs=1e-8)
+
+
+# ------------------------------------------------------------ column-structured masks
+def _ccl_like(seed=0, G=3, n=70, P=60, K=3):
+    """Stacked groups whose rows share their missing columns (genes not expressed in a line),
+    plus one missing entry in some rows (a construct's target gene) and a few entries observed
+    in a missing column."""
+    rng = np.random.default_rng(seed)
+    N = G * n
+    groups = np.repeat(np.arange(G), n)
+    L = rng.normal(size=(N, K)) * (rng.random((N, K)) < 0.3)
+    F = rng.normal(size=(P, K)) * (rng.random((P, K)) < 0.5)
+    sd = rng.uniform(0.2, 0.8, size=(G, P))
+    Y = L @ F.T + rng.normal(size=(N, P)) * sd[groups] + rng.normal(size=(G, P))[groups]
+    S = rng.uniform(0.1, 0.4, size=(N, P))
+    for g in range(G):
+        rows = np.flatnonzero(groups == g)
+        miss = np.flatnonzero(rng.random(P) < 0.35)
+        Y[np.ix_(rows, miss)] = np.nan
+        target = rng.integers(0, P, size=len(rows))
+        masked = rng.random(len(rows)) < 0.6
+        Y[rows[masked], target[masked]] = np.nan
+        back = rows[rng.choice(len(rows), 2, replace=False)]  # observed in a missing column
+        Y[back, miss[0]] = rng.normal(size=2)
+    return Y, groups, S
+
+
+def test_column_mask_matches_dense():
+    Y, groups, _ = _ccl_like(seed=1)
+    Zb = torch.as_tensor(np.isfinite(Y[groups == 0]))
+    m = ColumnMask.detect(Zb, torch.float64)
+    assert m is not None and m.has_extra and m.miss_rows.numel() > 0
+    Zf = Zb.double()
+    torch.testing.assert_close(m.dense(), Zf)
+    rng = np.random.default_rng(2)
+    n, P = Zb.shape
+    X, U = torch.as_tensor(rng.normal(size=(P, 3))), torch.as_tensor(rng.normal(size=(n, 3)))
+    torch.testing.assert_close(m @ X, Zf @ X)
+    torch.testing.assert_close(m @ X[:, 0], Zf @ X[:, 0])
+    torch.testing.assert_close(m.T @ U, Zf.T @ U)
+    torch.testing.assert_close(m.T @ U[:, 0], Zf.T @ U[:, 0])
+    A, B = torch.as_tensor(rng.normal(size=(n, 2))), torch.as_tensor(rng.normal(size=(P, 2)))
+    M0 = torch.as_tensor(rng.normal(size=(n, P))) * Zf
+    torch.testing.assert_close(m.addmm_(M0.clone(), A, B, -0.7), (M0 - 0.7 * A @ B.T) * Zf)
+    Yb = torch.as_tensor(np.nan_to_num(Y[groups == 0]))
+    torch.testing.assert_close(m.sub_outer(Yb, A, B, out=torch.empty(n, P, dtype=torch.float64)), (Yb - A @ B.T) * Zf)
+    torch.testing.assert_close(m.mm(A, B, out=torch.empty(n, P, dtype=torch.float64)), (A @ B.T) * Zf)
+    # Unstructured masks are not used through a column pattern.
+    assert ColumnMask.detect(torch.as_tensor(np.random.default_rng(3).random((n, P)) < 0.5), torch.float64) is None
+
+
+@pytest.mark.parametrize("case", ["group_column", "column", "row", "kronecker", "noisy", "dense"])
+def test_structured_mask_does_not_change_the_fit(case):
+    Y, groups, S = _ccl_like(seed=4)
+    if case == "dense":
+        Y = np.nan_to_num(Y)
+    vt = {"group_column": "group_column", "column": 2, "row": 1, "kronecker": (1, 2), "noisy": "group_column"}
+    kw = {"var_type": vt.get(case, "group_column"), "row_groups": groups, "device": "cpu", "verbose": 0}
+    if case == "noisy":
+        kw["S"] = S
+    fits = []
+    for structured in (True, False):
+        fl = Flash(Y, structured_mask=structured, block_elems=1500, **kw)
+        if case in ("group_column", "noisy", "dense"):
+            fl.add_intercept(groups=True)
+        fl.greedy(Kmax=3).backfit(maxiter=10)
+        fits.append(fl)
+    a, b = fits
+    # Blocks follow the groups only for group-wise variance; elsewhere blocks that straddle two
+    # groups have no single column pattern and use the dense mask.
+    full = kw["var_type"] == "group_column"
+    assert (a.n_structured_blocks == len(a.blocks)) if full else (0 < a.n_structured_blocks < len(a.blocks))
+    assert b.n_structured_blocks == 0
+    assert a.K == b.K
+    assert a.obj == pytest.approx(b.obj, abs=1e-7)
+    torch.testing.assert_close(a.R, b.R)
+    if a.W is not None:
+        torch.testing.assert_close(a.W, b.W)
+    ra, rb = a.result(), b.result()
+    np.testing.assert_allclose(ra.L_lfsr, rb.L_lfsr, atol=1e-6)
+
+
+def test_structured_mask_only_where_rows_share_their_pattern():
+    Y, groups, _ = _ccl_like(seed=5)
+    perm = np.random.default_rng(5).permutation(len(Y))
+    fl = Flash(Y[perm], var_type="group_column", row_groups=groups[perm], device="cpu", verbose=0, block_elems=1500)
+    assert fl.n_structured_blocks == 0
+    fl = Flash(Y, var_type="group_column", row_groups=groups, device="cpu", verbose=0, block_elems=1500)
+    assert fl.n_structured_blocks == len(fl.blocks)
+
+
+@pytest.mark.parametrize("var_type", ["group_column", None])
+def test_setup_leaves_caller_tensors_unchanged(var_type):
+    """Data and S passed as tensors of the engine's dtype and device are used without a copy;
+    setup must not change them (no in-place masking of the inputs)."""
+    Y, groups, S = _ccl_like(seed=6)
+    Yt, St = torch.as_tensor(Y), torch.as_tensor(S)
+    St[0, 0] = -1.0  # an invalid S: the entry is treated as missing
+    Y0, S0 = Yt.clone(), St.clone()
+    with pytest.warns(UserWarning, match="non-positive S"):
+        fl = Flash(Yt, S=St, var_type=var_type, row_groups=groups, device="cpu", verbose=0)
+    torch.testing.assert_close(Yt, Y0, equal_nan=True)
+    torch.testing.assert_close(St, S0)
+    assert not bool(fl.Z[0, 0])
