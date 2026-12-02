@@ -270,6 +270,17 @@ class Flash:
 
         br = max(1, min(self.N, block_elems // max(self.P, 1)))
         self.blocks = [(r0, min(r0 + br, self.N)) for r0 in range(0, self.N, br)]
+        if self.noise.cells == "group_column":
+            # Rows sorted by group (e.g. stacked cell lines): split blocks at group boundaries, so
+            # that per-(group, column) quantities of a block are one broadcast row.
+            g = self.row_groups.cpu().numpy()
+            starts = np.flatnonzero(np.r_[True, g[1:] != g[:-1]])
+            if len(starts) == int(g.max()) + 1:
+                ends = np.r_[starts[1:], self.N]
+                self.blocks = [
+                    (r0, min(r0 + br, int(e))) for s0, e in zip(starts, ends, strict=True) for r0 in range(s0, e, br)
+                ]
+            self.noise.set_blocks(self.blocks)
 
         # Factor state.
         self.K = 0
@@ -294,6 +305,7 @@ class Flash:
         self.kron = self.noise.kind == "kronecker"
         self.noisy = self.noise.kind == "noisy"
         self.track_W = self.kron or self.noisy
+        self._noisy_scale = None  # mean S^2 per cell (noisy noise; computed once)
         self.W = torch.zeros_like(self.Y) if self.track_W else None
         self.W_rec = [self.L.clone(), self.L.clone(), self.F.clone(), self.F.clone()]
         self.R2 = self.noise.zeros_stat()  # sum of R^2 per cell (tau-weighted for 'full')
@@ -370,11 +382,12 @@ class Flash:
         return self.noise.loglik(None if self.kron else self._ER2())
 
     def _update_tau_and_obj(self, update_tau: bool = True) -> None:
+        if update_tau and self.noisy:
+            self.obj = float(self.KL.sum() + self._noisy_estimate())
+            return
         if update_tau:
             if self.kron:
                 self._kron_estimate_tau()
-            elif self.noisy:
-                self._noisy_estimate()
             else:
                 self.noise.update(self._ER2())
         self.obj = float(self.KL.sum() + self._data_loglik())
@@ -384,51 +397,103 @@ class Flash:
         """E[R^2] for the rows r0:r1 (0 at missing entries)."""
         return self.R[r0:r1].square().add_(self.W[r0:r1])
 
-    def _noisy_estimate(self, rtol: float = 1e-10, maxiter: int = 100) -> None:
-        """Estimate sigma^2 per cell (flashier estimate.noisy.tau / optimize.noisy).
+    def _noisy_estimate(self, maxiter: int = 100) -> Tensor:
+        """Estimate sigma^2 per cell (flashier estimate.noisy.tau / optimize.noisy); returns the
+        expected log-likelihood of the data at the estimate.
 
         In each cell c, sigma^2 minimises f(x) = sum_{ij in c} log(S2_ij + x) + E[R_ij^2] / (S2_ij + x)
-        over [0, max(E[R^2] - S2)]. If f'(0) >= 0 the estimate is 0. Otherwise f' < 0 at 0 and
-        f' >= 0 at the upper end, and a Newton iteration safeguarded by bisection (warm-started at
-        the current estimate, all cells at once, one pass over the data per step) finds a local
-        minimum.
+        over [0, max(E[R^2] - S2)] (the expected log-likelihood is -(n log(2 pi) + sum_c f_c) / 2).
+        If f'(0) >= 0 the estimate is 0. Otherwise f' < 0 at 0 and f' >= 0 at the upper end, and
+        the root of f' in this bracket (a local minimum of f) is found for all cells at once, one
+        pass over the data per step: a Newton step when it stays inside the bracket, else a
+        false-position step (Illinois variant, superlinear also when the root is close to an end
+        of the bracket). Cells start at the current estimate, or at the moment estimate
+        mean(E[R^2] - S2) when that lies outside the bracket.
+
+        A cell stops when the next Newton step would raise the ELBO by at most
+        ``1e-3 * tol / n_cells`` (f'^2 / (4 f''), so the total error is far below the ELBO
+        tolerance ``tol``), when a Newton step changes sigma^2 by at most sqrt(eps) of the data
+        type times (sigma^2 + mean S^2 of the cell), or when the bracket is that narrow. The cell
+        keeps the last point at which f was evaluated, so the log-likelihood comes from the same
+        pass.
         """
         nz = self.noise
         shape = nz.cell_shape
         f64 = torch.float64
-        hi = torch.full(shape, -math.inf, dtype=f64, device=self.device)
-        d0 = torch.zeros(shape, dtype=f64, device=self.device)
+        dev = self.device
+        n = nz.counts.clamp_min(1)
+        if self._noisy_scale is None:
+            s2sum = torch.zeros(shape, dtype=f64, device=dev)
+            for r0, r1 in self.blocks:
+                nz.add_cells(s2sum, torch.where(self.Z[r0:r1], nz.S2[r0:r1], 0.0), r0, r1)
+            self._noisy_scale = s2sum / n
+        scale = self._noisy_scale
+        hi = torch.full(shape, -math.inf, dtype=f64, device=dev)
+        d0 = torch.zeros(shape, dtype=f64, device=dev)
+        f0 = torch.zeros(shape, dtype=f64, device=dev)
+        esum = torch.zeros(shape, dtype=f64, device=dev)
         for r0, r1 in self.blocks:
             E, S2, obs = self._er2_block(r0, r1), nz.S2[r0:r1], self.Z[r0:r1]
-            nz.max_cells(hi, torch.where(obs, E - S2, -math.inf), r0, r1)
-            nz.add_cells(d0, torch.where(obs, (1.0 - E / S2) / S2, 0.0), r0, r1)
+            nz.max_cells(hi, E - S2, r0, r1)  # -inf at missing entries (S2 = inf)
+            inv = 1.0 / S2  # 0 at missing entries
+            Einv = E * inv
+            nz.add_cells(d0, inv * (1.0 - Einv), r0, r1)
+            nz.add_cells(f0, torch.log(S2).masked_fill_(~obs, 0.0) + Einv, r0, r1)
+            nz.add_cells(esum, E, r0, r1)
         active = (hi > 0) & (d0 < 0)
-        lo = torch.zeros_like(hi)
+        lo, flo = torch.zeros_like(hi), d0
         hi = hi.clamp_min(0.0)
+        fhi = torch.full_like(hi, math.inf)  # f'(hi) >= 0; its value is not known yet
+        side = torch.zeros_like(hi)  # which end the last step replaced (-1 lo, +1 hi)
         x = nz.tau.to(f64)
+        x = torch.where((x > lo) & (x < hi), x, (esum / n) - scale)
         x = torch.where((x > lo) & (x < hi), x, 0.5 * hi)
         x = torch.where(active, x, torch.zeros_like(x))
+        fx = f0.clone()  # f at the current point of each cell
+        gain_tol = 1e-3 * self.tol / max(1, int((nz.counts > 0).sum()))
+        step_tol = math.sqrt(float(torch.finfo(self.dtype).eps))
         for _ in range(maxiter):
             if not bool(active.any()):
                 break
-            d1 = torch.zeros(shape, dtype=f64, device=self.device)
+            d1 = torch.zeros(shape, dtype=f64, device=dev)
             d2 = torch.zeros_like(d1)
+            fv = torch.zeros_like(d1)
             xd = x.to(self.dtype)
             for r0, r1 in self.blocks:
                 E, obs = self._er2_block(r0, r1), self.Z[r0:r1]
-                inv = torch.where(obs, 1.0 / (nz.S2[r0:r1] + nz.expand(xd, r0, r1)), 0.0)
+                v = nz.S2[r0:r1] + nz.expand(xd, r0, r1)
+                inv = 1.0 / v
                 Einv = E * inv
                 nz.add_cells(d1, inv * (1.0 - Einv), r0, r1)
                 nz.add_cells(d2, inv.square() * (2.0 * Einv - 1.0), r0, r1)
-            lo = torch.where(active & (d1 < 0), x, lo)
-            hi = torch.where(active & (d1 >= 0), x, hi)
-            newton = x - d1 / torch.where(d2 > 0, d2, torch.ones_like(d2))
-            ok = (d2 > 0) & (newton > lo) & (newton < hi)
-            xn = torch.where(ok, newton, 0.5 * (lo + hi))
-            done = ((xn - x).abs() <= rtol * xn.abs().clamp_min(1e-300)) | (hi - lo <= rtol * hi)
-            x = torch.where(active, xn, x)
+                nz.add_cells(fv, torch.log(v).masked_fill_(~obs, 0.0) + Einv, r0, r1)
+            fx = torch.where(active, fv, fx)
+            neg = active & (d1 < 0)
+            pos = active & (d1 >= 0)
+            # Illinois: when the same end is replaced twice in a row, halve f' at the other end.
+            fhi = torch.where(neg & (side < 0), 0.5 * fhi, fhi)
+            flo = torch.where(pos & (side > 0), 0.5 * flo, flo)
+            lo, flo = torch.where(neg, x, lo), torch.where(neg, d1, flo)
+            hi, fhi = torch.where(pos, x, hi), torch.where(pos, d1, fhi)
+            side = torch.where(neg, -1.0, torch.where(pos, 1.0, side))
+            convex = d2 > 0
+            gain = torch.where(convex, d1.square() / (4.0 * torch.where(convex, d2, 1.0)), math.inf)
+            newton = x - d1 / torch.where(convex, d2, 1.0)
+            ok = convex & (newton > lo) & (newton < hi)
+            finite = torch.isfinite(fhi) & (fhi > flo)
+            fp = lo - flo * (hi - lo) / torch.where(finite, fhi - flo, 1.0)
+            fp_ok = finite & (fp > lo) & (fp < hi)
+            xn = torch.where(ok, newton, torch.where(fp_ok, fp, 0.5 * (lo + hi)))
+            tol_c = step_tol * (xn.abs() + scale)
+            # Step size only counts for Newton steps: a false-position step from a far end of the
+            # bracket can be tiny without being close to the root.
+            done = (ok & ((gain <= gain_tol) | ((xn - x).abs() <= tol_c))) | (hi - lo <= tol_c)
+            # Converged cells keep the evaluated point (whose f is known); the others move on.
+            x = torch.where(active & ~done, xn, x)
             active = active & ~done
         nz.tau = x.to(self.dtype)
+        n_obs = nz.counts.sum()
+        return -0.5 * (n_obs * _LOG_2PI + fx.sum())
 
     def _noisy_loglik(self) -> Tensor:
         """-1/2 sum over observed entries of log(2 pi / tau) + tau E[R^2] (flashier calc.obj)."""

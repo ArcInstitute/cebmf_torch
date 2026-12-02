@@ -110,6 +110,7 @@ class Noise:
             self.tau = torch.ones(shape, dtype=dtype, device=device)
         else:
             self.tau = torch.as_tensor(tau, dtype=dtype, device=device).reshape(shape).clone()
+        self.block_group: dict = {}  # (r0, r1) -> group of a single-group row block
         self.counts: Tensor | None = None  # observed entries per cell (float64)
         self.log_tau_full: Tensor | None = None  # sum of log tau over observed entries ("full")
 
@@ -150,6 +151,16 @@ class Noise:
         return torch.zeros(self.stat_shape, dtype=torch.float64, device=self.device)
 
     # ------------------------------------------------------------- noisy noise
+    def set_blocks(self, blocks: list[tuple[int, int]]) -> None:
+        """Record the row blocks that lie within one group (``group_column`` cells)."""
+        if self.row_groups is None:
+            return
+        self.block_group = {}
+        for r0, r1 in blocks:
+            g = self.row_groups[r0:r1]
+            if bool((g == g[0]).all()):
+                self.block_group[(r0, r1)] = int(g[0])
+
     def expand(self, c: Tensor, r0: int, r1: int) -> Tensor:
         """Per-cell values ``c`` broadcast to the rows r0:r1 of an N x P block."""
         k = self.cells
@@ -159,6 +170,9 @@ class Noise:
             return c[r0:r1, None]
         if k == "column":
             return c[None, :]
+        g = self.block_group.get((r0, r1))
+        if g is not None:
+            return c[g][None, :]
         return c[self.row_groups[r0:r1]]
 
     def block_tau(self, r0: int, r1: int, t: Tensor | None = None) -> Tensor:
@@ -169,15 +183,17 @@ class Noise:
     def add_cells(self, out: Tensor, Mb: Tensor, r0: int, r1: int) -> None:
         """Accumulate per-cell sums of the block ``Mb`` (rows r0:r1) into ``out`` (float64)."""
         k = self.cells
-        Mb = Mb.to(torch.float64)
+        f64 = torch.float64
         if k == "constant":
-            out += Mb.sum()
+            out += Mb.sum(dtype=f64)
         elif k == "row":
-            out[r0:r1] += Mb.sum(1)
+            out[r0:r1] += Mb.sum(1, dtype=f64)
         elif k == "column":
-            out += Mb.sum(0)
+            out += Mb.sum(0, dtype=f64)
+        elif (r0, r1) in self.block_group:
+            out[self.block_group[(r0, r1)]] += Mb.sum(0, dtype=f64)
         else:
-            out.index_add_(0, self.row_groups[r0:r1], Mb)
+            out.index_add_(0, self.row_groups[r0:r1], Mb.to(f64))
 
     def max_cells(self, out: Tensor, Mb: Tensor, r0: int, r1: int) -> None:
         """Per-cell maxima of the block ``Mb`` into ``out`` (in place)."""
@@ -189,6 +205,9 @@ class Noise:
             out[r0:r1] = torch.maximum(out[r0:r1], Mb.max(1).values)
         elif k == "column":
             out.copy_(torch.maximum(out, Mb.max(0).values))
+        elif (r0, r1) in self.block_group:
+            g = self.block_group[(r0, r1)]
+            out[g] = torch.maximum(out[g], Mb.max(0).values)
         else:
             idx = self.row_groups[r0:r1, None].expand_as(Mb)
             out.scatter_reduce_(0, idx, Mb, reduce="amax")

@@ -495,3 +495,20 @@ def test_noisy_save_load(tmp_path):
     assert back.obj == pytest.approx(fl.obj, abs=1e-8)
     with pytest.raises(ValueError):
         Flash.load(str(ck), Y, S=S, var_type=2, device="cpu", verbose=0)
+
+
+def test_noisy_float32_matches_float64_with_small_S():
+    """Regression: a few tiny S entries make f'(0) huge, so false-position steps from x = 0 are
+    tiny; in float32 these were mistaken for convergence (sqrt(eps) step test)."""
+    Y, groups = _stacked(seed=8, n=100, P=60)
+    rng = np.random.default_rng(8)
+    S = rng.uniform(0.1, 0.4, size=Y.shape)
+    S[rng.random(Y.shape) < 0.02] = 1e-3
+    fits = {}
+    for dt in (torch.float64, torch.float32):
+        fl = Flash(Y, S=S, var_type="group_column", row_groups=groups, dtype=dt, device="cpu", verbose=0)
+        fl.add_intercept(groups=True)
+        fits[dt] = fl
+    a, b = fits[torch.float64], fits[torch.float32]
+    np.testing.assert_allclose(b.noise.tau.double().numpy(), a.noise.tau.numpy(), atol=2e-3)
+    assert b.obj == pytest.approx(a.obj, rel=1e-6)
