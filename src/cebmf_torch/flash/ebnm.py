@@ -17,11 +17,18 @@ Conventions shared with ``ebnm``:
 
 All optimisation runs in float64 on the input device; results are cast back to
 the input dtype.
+
+On a GPU, the slab log-densities of the point priors (evaluated a few times per fit, with
+their gradients) are compiled with ``torch.compile``, which fuses their few hundred
+elementwise operations into a handful of kernels; a prior fit is then about twice as fast.
+See :func:`set_compile`.
 """
 
 from __future__ import annotations
 
 import math
+import os
+import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -106,19 +113,83 @@ def _logg_exp_fast(x: Tensor, s: Tensor, a: Tensor) -> Tensor:
     return torch.where(neg, v_neg, torch.where(mid, v_mid, v_big))
 
 
+# ---------------------------------------------------------------------------------------
+# torch.compile of the slab log-densities
+# ---------------------------------------------------------------------------------------
+_COMPILE = {"mode": os.environ.get("CEBMF_FLASH_COMPILE", "auto"), "backend": "inductor"}
+_compiled: dict = {}  # eager function -> compiled function, or None after a failure
+
+
+def set_compile(mode: str | bool = "auto", backend: str = "inductor") -> None:
+    """Choose when the point priors' slab log-densities are compiled with ``torch.compile``.
+
+    ``mode``: ``"auto"`` (default: on CUDA tensors only), ``True``/``"1"`` (always; on the CPU
+    this needs a C++ compiler and gains less) or ``False``/``"0"`` (never). The default can also
+    be set with the environment variable ``CEBMF_FLASH_COMPILE``. The kernels work for any input
+    size; they are compiled once per gradient pattern, in the first prior fits of a session
+    (seconds; ``TORCHINDUCTOR_CACHE_DIR`` keeps them across runs). If
+    compiling fails, the solver warns and continues uncompiled; results agree to ~1e-12.
+    ``backend`` is passed to ``torch.compile`` (e.g. ``"eager"`` to test the tracing only).
+    """
+    mode = {True: "1", False: "0"}.get(mode, mode)
+    if mode not in ("auto", "1", "0"):
+        raise ValueError("mode must be 'auto', True or False")
+    _COMPILE.update(mode=mode, backend=backend)
+    _compiled.clear()
+
+
+def _use_compile(x: Tensor) -> bool:
+    mode = _COMPILE["mode"]
+    return mode == "1" or (mode == "auto" and x.is_cuda)
+
+
+def _slab_call(fn, x: Tensor, s: Tensor, beta: Tensor) -> Tensor:
+    """``fn(x, s, beta)``, compiled when enabled (see :func:`set_compile`). The first call of
+    each function compiles its forward and backward on the current inputs; on failure the
+    function stays uncompiled for the rest of the session."""
+    if not _use_compile(x):
+        return fn(x, s, beta)
+    if fn not in _compiled:
+        cf = None
+        try:
+            # Size-generic kernels from the start (dynamic=True): one version per grad pattern,
+            # whatever the input sizes (they vary, e.g. when entries with infinite s are left
+            # out). torch's default (dynamic=None) switches to size-generic kernels only at the
+            # second size seen; on an H100 that made fits with n = 115,500 3x slower than eager.
+            cf = torch.compile(fn, backend=_COMPILE["backend"], dynamic=True)
+            b = beta.detach().clone().requires_grad_(True)
+            with torch.enable_grad():
+                cf(x.detach(), s.detach(), b).sum().backward()
+        except Exception as e:  # noqa: BLE001 -- any compiler failure: fall back to eager
+            warnings.warn(
+                f"torch.compile of {fn.__qualname__} failed ({type(e).__name__}: {str(e)[:200]}); "
+                "using the uncompiled function. Set CEBMF_FLASH_COMPILE=0 to skip compiling.",
+                stacklevel=3,
+            )
+            cf = None
+        _compiled[fn] = cf
+    cf = _compiled[fn]
+    return fn(x, s, beta) if cf is None else cf(x, s, beta)
+
+
 def _norm_logpdf(x: Tensor, var: Tensor) -> Tensor:
     return -0.5 * (_LOG_2PI + torch.log(var) + x.square() / var)
 
 
-def _minimize(loss_fn, params: list[Tensor], max_iter: int, tol: float) -> None:
+def _minimize(loss_fn, params: list[Tensor], max_iter: int, tol: float, scale: float | None = None) -> float | None:
     """Minimise ``loss_fn`` over ``params`` in place with L-BFGS (strong Wolfe).
 
     ``tol`` is relative to the size of the objective (a sum over entries): the
     gradient tolerance is ``tol * |loss|`` and the change tolerance
-    ``1e-3 * tol * |loss|``.
+    ``1e-3 * tol * |loss|``, with |loss| at the start, or ``scale`` when the caller
+    already knows it (saves one evaluation).
+
+    Returns the loss at the final parameters when L-BFGS evaluated it there (the line
+    search usually ends on an evaluated point), else None.
     """
-    with torch.no_grad():
-        scale = abs(float(loss_fn()))
+    if scale is None:
+        with torch.no_grad():
+            scale = abs(float(loss_fn()))
     scale = max(scale, 1.0) if math.isfinite(scale) else 1.0
     opt = torch.optim.LBFGS(
         params,
@@ -131,20 +202,37 @@ def _minimize(loss_fn, params: list[Tensor], max_iter: int, tol: float) -> None:
         line_search_fn="strong_wolfe",
     )
     big = torch.tensor(1e300, dtype=params[0].dtype, device=params[0].device)
+    seen_p: list[Tensor] = []
+    seen_f: list[Tensor] = []
 
     def closure():
         opt.zero_grad(set_to_none=True)
         loss = loss_fn()
-        if not torch.isfinite(loss):
-            # Push the line search back towards the feasible region.
-            return big.clone().requires_grad_(False)
         loss.backward()
-        return loss
+        # A non-finite loss pushes the line search back towards the feasible region: report a
+        # huge loss and no gradient, decided on the device (no host sync before L-BFGS's own).
+        ok = torch.isfinite(loss)
+        for p in params:
+            if p.grad is not None:
+                p.grad = torch.where(ok, p.grad, torch.zeros_like(p.grad))
+        out = torch.where(ok, loss.detach(), big)
+        seen_p.append(torch.cat([p.detach().reshape(-1) for p in params]))
+        seen_f.append(out)
+        return out
 
     try:
         opt.step(closure)
     except RuntimeError:
-        pass
+        return None
+    if not seen_p:
+        return None
+    # The loss at the final parameters, if evaluated there (one host sync).
+    final = torch.cat([p.detach().reshape(-1) for p in params])
+    hit = (torch.stack(seen_p) == final).all(1)
+    f = torch.stack(seen_f)
+    last = torch.where(hit, torch.arange(len(seen_f), device=f.device), -1).max()
+    found, value = torch.stack([last.to(f.dtype), f[last.clamp_min(0)]]).tolist()
+    return value if found >= 0 and value < 1e300 else None
 
 
 class EBNM:
@@ -372,8 +460,11 @@ class _PointFamily(EBNM):
 
     max_polish = 10
 
-    # subclasses: _slab(x, s, beta) -> per-entry log density (beta may be per entry);
-    # _beta0_m2(mean of x^2) -> default beta; _to_g(w, beta); _from_g(g) -> (w, beta)
+    # subclasses: _slab_fn(x, s, beta) (staticmethod) -> per-entry log density (beta may be per
+    # entry); _beta0_m2(mean of x^2) -> default beta; _to_g(w, beta); _from_g(g) -> (w, beta)
+
+    def _slab(self, x, s, beta):
+        return _slab_call(type(self)._slab_fn, x, s, beta)
 
     def _beta0(self, x, s) -> float:
         return float(self._beta0_m2(x.square().mean()))
@@ -390,10 +481,13 @@ class _PointFamily(EBNM):
     def _estimate(self, x, s, g_init):
         lf = _norm_logpdf(x, s.square())
         candidates = []
+        scale = None  # |log-likelihood| near the start (tolerance scale of the L-BFGS runs)
         if g_init is not None:
             w_i, b_i = self._from_g(g_init)
             if w_i > 0:
-                candidates.append((self._loglik_at(x, s, lf, w_i, b_i), w_i, b_i))
+                ll_i = self._loglik_at(x, s, lf, w_i, b_i)
+                candidates.append((ll_i, w_i, b_i))
+                scale = abs(ll_i) if math.isfinite(ll_i) else None
             w0, b0 = min(max(w_i, 1e-3), 1 - 1e-3), (b_i if w_i > 0 else self._beta0(x, s))
         else:
             w0, b0 = 0.5, self._beta0(x, s)
@@ -417,8 +511,10 @@ class _PointFamily(EBNM):
                     at_boundary = True
                     alpha.fill_(math.log(1 / 1e-3 - 1))
                     beta.copy_(b1.detach())
+        ll_end = None  # log-likelihood at the final (w, beta), when already evaluated
         if not at_boundary:
-            _minimize(joint, [alpha, beta], self.max_iter, self.tol)
+            f = _minimize(joint, [alpha, beta], self.max_iter, self.tol, scale=scale)
+            ll_end = None if f is None else -f
         w = float(torch.sigmoid(alpha.detach()))
         prev = -math.inf
         n_polish = self.max_polish if (w < 0.01 or w > 0.99) else 0
@@ -431,14 +527,18 @@ class _PointFamily(EBNM):
             def slab_only(w_fixed=w):
                 return -_log_mix(w_fixed, lf, self._slab(x, s, beta)).sum()
 
-            _minimize(slab_only, [beta], self.max_iter, self.tol)
-            ll = self._loglik_at(x, s, lf, w, float(beta.detach()))
+            f = _minimize(slab_only, [beta], self.max_iter, self.tol, scale=scale)
+            ll = self._loglik_at(x, s, lf, w, float(beta.detach())) if f is None else -f
+            ll_end = ll
+            if math.isfinite(ll):
+                scale = abs(ll)
             if ll - prev <= 1e-12 * (1.0 + abs(ll)):
                 break
             prev = ll
         b = float(beta.detach())
         if w > 0 and math.isfinite(b):
-            candidates.append((self._loglik_at(x, s, lf, w, b), w, b))
+            ll_b = ll_end if ll_end is not None else self._loglik_at(x, s, lf, w, b)
+            candidates.append((ll_b, w, b))
         candidates.append((float(lf.sum()), 0.0, b0))
         candidates = [c for c in candidates if math.isfinite(c[0])]
         _, w, b = max(candidates, key=lambda c: c[0])
@@ -564,7 +664,8 @@ class PointNormal(_PointFamily):
 
     name = "point_normal"
 
-    def _slab(self, x, s, beta):
+    @staticmethod
+    def _slab_fn(x, s, beta):
         return _norm_logpdf(x, s.square() + beta.exp())
 
     def _beta0_m2(self, m2: Tensor) -> Tensor:
@@ -601,7 +702,8 @@ class PointLaplace(_PointFamily):
 
     name = "point_laplace"
 
-    def _slab(self, x, s, beta):
+    @staticmethod
+    def _slab_fn(x, s, beta):
         a = beta.exp()
         return torch.logaddexp(_logg_exp_fast(x, s, a), _logg_exp_fast(-x, s, a)) - math.log(2.0)
 
@@ -643,7 +745,8 @@ class PointExponential(_PointFamily):
     name = "point_exponential"
     sign = 1
 
-    def _slab(self, x, s, beta):
+    @staticmethod
+    def _slab_fn(x, s, beta):
         return _logg_exp_fast(x, s, beta.exp())
 
     def _beta0_m2(self, m2: Tensor) -> Tensor:

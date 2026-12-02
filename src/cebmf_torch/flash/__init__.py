@@ -13,6 +13,7 @@ from .ebnm import (
     PointLaplace,
     PointNormal,
     get_prior,
+    set_compile,
 )
 from .flash import Flash, FlashResult, flash
 
@@ -29,4 +30,5 @@ __all__ = [
     "PointNormal",
     "flash",
     "get_prior",
+    "set_compile",
 ]

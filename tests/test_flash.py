@@ -6,6 +6,7 @@ flashier 1.0.60).
 
 import json
 import math
+import os
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,9 @@ EBNM_CASES = json.loads((FIXTURES / "ebnm_flash_reference.json").read_text())
 FLASH_CASES = json.loads((FIXTURES / "flash_reference.json").read_text())
 
 PARAMETRIC = ["point_normal", "point_laplace", "point_exponential", "normal"]
+# Device of the flashier comparison (e.g. CEBMF_TEST_DEVICE=cuda checks the GPU path, where the
+# prior fits are compiled).
+TEST_DEVICE = os.environ.get("CEBMF_TEST_DEVICE", "cpu")
 
 
 def _case(family):
@@ -123,7 +127,7 @@ def test_flash_matches_flashier(case):
     S = None if case.get("S") is None else np.array(case["S"], dtype=float)
     var_type = None if case["var_type"] == "none" else case["var_type"]
     prior = "point_laplace" if "_pl" in case["name"] else "point_normal"
-    fl = Flash(Y, S=S, var_type=var_type, device="cpu", verbose=0)
+    fl = Flash(Y, S=S, var_type=var_type, device=TEST_DEVICE, verbose=0)
     if case["intercept"]:
         fl.add_intercept()
     assert fl.obj == pytest.approx(case["elbo_init"], abs=1e-4)
@@ -769,3 +773,58 @@ def test_setup_leaves_caller_tensors_unchanged(var_type):
     torch.testing.assert_close(Yt, Y0, equal_nan=True)
     torch.testing.assert_close(St, S0)
     assert not bool(fl.Z[0, 0])
+
+
+# ------------------------------------------------------------ torch.compile of slab densities
+@pytest.fixture
+def compile_setting():
+    from cebmf_torch.flash import ebnm as E
+
+    yield E
+    E.set_compile("auto")
+
+
+def _compile_fit(Y, groups):
+    fl = Flash(Y, var_type="group_column", row_groups=groups, device="cpu", verbose=0)
+    fl.add_intercept(groups=True)
+    lprior = GroupPrior(get_prior("point_laplace"), torch.as_tensor(groups))
+    fl.greedy(Kmax=3, ebnm=[lprior, get_prior("point_exponential")]).backfit(maxiter=5)
+    fl.greedy(Kmax=1, ebnm="point_normal")
+    return fl
+
+
+def test_compiled_slab_densities_give_the_same_fit(compile_setting):
+    """With compilation forced on (the tracing-only 'eager' backend runs on the CPU), the point
+    priors' slab densities go through torch.compile and fits are unchanged."""
+    E = compile_setting
+    Y, groups = _stacked(seed=16)
+    E.set_compile(False)
+    ref = _compile_fit(Y, groups)
+    E.set_compile(True, backend="eager")
+    fl = _compile_fit(Y, groups)
+    assert {f.__qualname__ for f, c in E._compiled.items() if c is not None} >= {
+        "PointLaplace._slab_fn",
+        "PointExponential._slab_fn",
+        "PointNormal._slab_fn",
+    }
+    assert fl.K == ref.K
+    assert fl.obj == pytest.approx(ref.obj, abs=1e-8)
+    torch.testing.assert_close(fl.L, ref.L)
+
+
+def test_failed_compile_falls_back_to_eager(compile_setting):
+    E = compile_setting
+
+    def broken(gm, example_inputs):
+        raise RuntimeError("no compiler")
+
+    Y, groups = _stacked(seed=17)
+    E.set_compile(False)
+    ref = Flash(Y, var_type=2, device="cpu", verbose=0).greedy(Kmax=2, ebnm="point_laplace")
+    E.set_compile(True, backend=broken)
+    with pytest.warns(UserWarning, match="torch.compile of PointLaplace._slab_fn failed"):
+        fl = Flash(Y, var_type=2, device="cpu", verbose=0).greedy(Kmax=2, ebnm="point_laplace")
+    assert E._compiled[E.PointLaplace._slab_fn] is None
+    assert fl.obj == pytest.approx(ref.obj, abs=1e-10)
+    with pytest.raises(ValueError):
+        E.set_compile("sometimes")

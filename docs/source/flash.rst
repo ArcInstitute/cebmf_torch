@@ -182,5 +182,15 @@ precisions
 differences matter: flashier's convergence tolerance is
 :math:`\sqrt{\epsilon}\,NP`.
 
+On a GPU, the prior fits are limited by kernel launches, not arithmetic. The
+slab log-densities of the point priors are therefore compiled with
+``torch.compile`` (size-generic kernels, compiled once per session), which
+makes a prior fit about twice as fast. Control this with
+``cebmf_torch.flash.set_compile`` or the environment variable
+``CEBMF_FLASH_COMPILE`` (``auto``: CUDA only, the default; ``1``; ``0``); if
+compiling fails, the fit continues uncompiled with a warning. The first
+compile takes about half a minute; set ``TORCHINDUCTOR_CACHE_DIR`` to shared
+storage in batch jobs so that later jobs reuse the kernels (a few seconds).
+
 Not implemented yet: tensors, low-rank or sparse data input, posterior
 samplers, noisy Kronecker variance, parallel backfits and timeouts.
