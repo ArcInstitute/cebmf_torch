@@ -512,3 +512,13 @@ def test_noisy_float32_matches_float64_with_small_S():
     a, b = fits[torch.float64], fits[torch.float32]
     np.testing.assert_allclose(b.noise.tau.double().numpy(), a.noise.tau.numpy(), atol=2e-3)
     assert b.obj == pytest.approx(a.obj, rel=1e-6)
+
+
+@pytest.mark.parametrize("var_type", [2, "group_column", (1, 2)])
+def test_cache_mask_does_not_change_the_fit(var_type):
+    Y, groups = _stacked(seed=9)
+    kw = {"var_type": var_type, "row_groups": groups, "device": "cpu", "verbose": 0}
+    a = Flash(Y, **kw).greedy(Kmax=2).backfit(maxiter=3)
+    b = Flash(Y, cache_mask=False, **kw).greedy(Kmax=2).backfit(maxiter=3)
+    assert b.Zf is None and a.Zf is not None
+    assert a.obj == pytest.approx(b.obj, abs=1e-8)

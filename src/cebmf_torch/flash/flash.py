@@ -118,6 +118,10 @@ class Flash:
         ``"cuda"`` explicitly in GPU jobs so that a missing GPU is an error.
     block_elems : int
         Maximum entries per row block in N x P reductions (bounds temporaries).
+    cache_mask : bool
+        Keep the observed-entry mask as a float N x P matrix (default). This costs one more
+        N x P array but avoids converting the boolean mask block by block every time it
+        enters a product (about a quarter of the GPU time of a greedy iteration otherwise).
     ebnm_device : str, torch.device or None
         Device for the prior (EBNM) fits; default: ``device``. Each fit works on
         one vector of length N or P with many small operations, so for short
@@ -139,6 +143,7 @@ class Flash:
         dtype: torch.dtype = torch.float64,
         device=None,
         block_elems: int = 2**26,
+        cache_mask: bool = True,
         ebnm_device=None,
         verbose: int = 1,
         progress_every: float = 60.0,
@@ -265,6 +270,7 @@ class Flash:
 
         self.Y = torch.where(Z, Y, torch.zeros_like(Y))
         self.Z = Z
+        self.Zf = Z.to(dtype) if cache_mask else None  # float copy of the mask (see cache_mask)
         self.any_missing = not bool(Z.all())
         del Y
 
@@ -333,6 +339,9 @@ class Flash:
             print(msg, flush=True)
 
     def _Zb(self, r0: int, r1: int) -> Tensor:
+        """The observed-entry mask of rows r0:r1 as floats."""
+        if self.Zf is not None:
+            return self.Zf[r0:r1]
         return self.Z[r0:r1].to(self.dtype)
 
     def _ER2(self) -> Tensor:
@@ -671,7 +680,9 @@ class Flash:
     def _side_args(self, k: int, n: int) -> tuple[Tensor, Tensor]:
         """Normal-means data (x, s) for side n (0 = L, 1 = F) of factor k."""
         nz = self.noise
-        if n == 0:
+        if self.noisy:
+            denom, num = self._side_sums_noisy(k, n)
+        elif n == 0:
             fv, f2, lv = self.F[:, k], self.F2[:, k], self.L[:, k]
             ff = fv.square()
             denom = torch.empty(self.N, dtype=self.dtype, device=self.device)
@@ -690,6 +701,38 @@ class Flash:
                 denom += nz.wrmatvec(Zb, r0, r1, l2[r0:r1])
                 num += nz.wrmatvec(self.R[r0:r1], r0, r1, lv[r0:r1])
                 num += fv * nz.wrmatvec(Zb, r0, r1, ll[r0:r1])
+        return self._nm_data(num, denom)
+
+    def _side_sums_noisy(self, k: int, n: int) -> tuple[Tensor, Tensor]:
+        """Side sums for noisy noise, forming each block's precisions T = 1 / (S2 + sigma^2) once
+        (T is 0 at missing entries, so no mask is needed): denom = T E[other^2],
+        num = (T * R) E[other] + E[this] (T E[other]^2)."""
+        nz = self.noise
+        if n == 0:
+            fv, f2, lv = self.F[:, k], self.F2[:, k], self.L[:, k]
+            V = torch.stack([f2, fv.square()], 1)
+            denom = torch.empty(self.N, dtype=self.dtype, device=self.device)
+            num = torch.empty_like(denom)
+            for r0, r1 in self.blocks:
+                T = nz.block_tau(r0, r1)
+                TV = T @ V
+                denom[r0:r1] = TV[:, 0]
+                num[r0:r1] = (T * self.R[r0:r1]) @ fv + lv[r0:r1] * TV[:, 1]
+        else:
+            lv, l2, fv = self.L[:, k], self.L2[:, k], self.F[:, k]
+            U = torch.stack([l2, lv.square()], 1)
+            denom = torch.zeros(self.P, dtype=self.dtype, device=self.device)
+            num = torch.zeros_like(denom)
+            for r0, r1 in self.blocks:
+                T = nz.block_tau(r0, r1)
+                TU = T.T @ U[r0:r1]
+                denom += TU[:, 0]
+                num += (T * self.R[r0:r1]).T @ lv[r0:r1] + fv * TU[:, 1]
+        return denom, num
+
+    @staticmethod
+    def _nm_data(num: Tensor, denom: Tensor) -> tuple[Tensor, Tensor]:
+        """(x, s) = (num / denom, 1 / sqrt(denom)); s = inf where denom = 0."""
         pos = denom > 0
         s2 = torch.where(pos, 1.0 / torch.where(pos, denom, torch.ones_like(denom)), torch.full_like(denom, math.inf))
         x = torch.where(pos, num * s2, torch.zeros_like(num))
