@@ -469,6 +469,9 @@ class _PointFamily(EBNM):
     """
 
     max_polish = 10
+    # Solver for the joint (logit w, beta) fit of GroupPrior's groups: "newton" (per group,
+    # see _newton_grouped) or "lbfgs" (one L-BFGS run over all groups).
+    grouped_solver = "newton"
 
     # subclasses: _slab_fn(x, s, beta) (staticmethod) -> per-entry log density (beta may be per
     # entry); _beta0_m2(mean of x^2) -> default beta; _to_g(w, beta); _from_g(g) -> (w, beta)
@@ -597,7 +600,18 @@ class _PointFamily(EBNM):
             a = alpha[gidx]
             return -_segment_sum(torch.logaddexp(lf + tF.logsigmoid(-a), slab(beta) + tF.logsigmoid(a)), gidx, G).sum()
 
-        _minimize(joint, [alpha, beta], self.max_iter, tol)
+        if self.grouped_solver == "newton":
+            # All groups with data, also those starting at w = 1e-3 or 1 - 1e-3 (a warm start at
+            # a boundary, or dense): a spike-only warm start can still gain a small slab. Groups
+            # that move to a boundary stop there and the refinement below handles them.
+            free = has_data
+            if bool(free.any()):
+                a_new, b_new = self._newton_grouped(x, s, lf, gidx, G, alpha.detach(), beta.detach(), free)
+                with torch.no_grad():
+                    alpha.copy_(a_new)
+                    beta.copy_(b_new)
+        else:
+            _minimize(joint, [alpha, beta], self.max_iter, tol)
         w = torch.sigmoid(alpha.detach())
         polish = (w < 0.01) | (w > 0.99)
         if bool(polish.any()):
@@ -642,6 +656,87 @@ class _PointFamily(EBNM):
             else:
                 out.append(self._to_g(0.0, b0_l[j]))
         return out
+
+    def _newton_grouped(self, x, s, lf, gidx, G, alpha, beta, free, max_steps: int = 50):
+        """Maximise each group's log-likelihood over (alpha = logit w, beta) by Newton's method.
+
+        All groups are updated together, one pass over the entries per evaluation. The
+        gradient is exact; the beta curvature of the slab log-density comes from a forward
+        difference of its gradient (accurate enough for the step; the fixed point depends only
+        on the gradient). Each group has a backtracking line search and stops when the
+        predicted gain falls below ``tol * (1 + |loglik|)``; groups whose w leaves
+        [1e-4, 1 - 1e-4] stop (the boundary refinement takes over). Returns (alpha, beta).
+        """
+        cnt = torch.bincount(gidx, minlength=G).to(x.dtype)
+        alpha, beta = alpha.clone(), beta.clone()
+        active = free.clone()
+
+        def slab_d(b):  # per-entry slab log-density and its derivative in beta
+            be = b[gidx].detach().requires_grad_(True)
+            with torch.enable_grad():
+                lg = self._slab(x, s, be)
+                (d,) = torch.autograd.grad(lg.sum(), be)
+            return lg.detach(), d
+
+        def loglik(a, lg):
+            ae = a[gidx]
+            return _segment_sum(torch.logaddexp(lf + tF.logsigmoid(-ae), lg + tF.logsigmoid(ae)), gidx, G)
+
+        with torch.no_grad():
+            lg, d1 = slab_d(beta)
+            ll = loglik(alpha, lg)
+            for _ in range(max_steps):
+                if not bool(active.any()):
+                    break
+                h = 1e-5 * (1.0 + beta.abs())
+                _, d1h = slab_d(beta + h)
+                d2 = (d1h - d1) / h[gidx]
+                ae = alpha[gidx]
+                pi = torch.sigmoid(ae)
+                r = torch.sigmoid(ae + lg - lf)
+                rr = r * (1 - r)
+                ga = _segment_sum(r - pi, gidx, G)
+                gb = _segment_sum(r * d1, gidx, G)
+                pis = torch.sigmoid(alpha)
+                haa = _segment_sum(rr, gidx, G) - cnt * pis * (1 - pis)
+                hab = _segment_sum(rr * d1, gidx, G)
+                hbb = _segment_sum(rr * d1.square() + r * d2, gidx, G)
+                # Make -H positive definite (Levenberg shift by the largest eigenvalue of H).
+                tr, det = haa + hbb, haa * hbb - hab.square()
+                lam_max = 0.5 * tr + torch.sqrt((0.25 * tr.square() - det).clamp_min(0))
+                shift = torch.where(lam_max >= 0, lam_max + 1e-8 * (1 + tr.abs()), torch.zeros_like(lam_max))
+                naa, nbb, nab = shift - haa, shift - hbb, -hab
+                ndet = naa * nbb - nab.square()
+                da = (nbb * ga - nab * gb) / ndet
+                db = (naa * gb - nab * ga) / ndet
+                gain = 0.5 * (ga * da + gb * db)  # predicted increase
+                ok = torch.isfinite(da) & torch.isfinite(db)
+                active &= ok & (gain > self.tol * (1.0 + ll.abs()))
+                if not bool(active.any()):
+                    break
+                # Limit steps in logit (5) and beta (2), then backtrack per group.
+                f = torch.minimum(torch.ones_like(da), torch.minimum(5.0 / da.abs(), 2.0 / db.abs()))
+                da, db = da * f, db * f
+                t = torch.where(active, torch.ones_like(da), torch.zeros_like(da))
+                for _ in range(30):
+                    a_try, b_try = alpha + t * da, beta + t * db
+                    lg_try = self._slab(x, s, b_try[gidx])
+                    ll_try = loglik(a_try, lg_try)
+                    good = torch.isfinite(ll_try) & (ll_try >= ll - 1e-12 * (1.0 + ll.abs()))
+                    bad = active & (t > 0) & ~good
+                    if not bool(bad.any()):
+                        break
+                    t = torch.where(bad, 0.5 * t, t)
+                    t = torch.where(bad & (t < 1e-10), torch.zeros_like(t), t)
+                moved = active & (t > 0)
+                active &= moved
+                alpha = torch.where(moved, alpha + t * da, alpha)
+                beta = torch.where(moved, beta + t * db, beta)
+                lg, d1 = slab_d(beta)
+                ll = loglik(alpha, lg)
+                w = torch.sigmoid(alpha)
+                active &= (w > 1e-4) & (w < 1 - 1e-4)
+        return alpha, beta
 
     def _gamma(self, x, s, w: Tensor, lg: Tensor):
         """Posterior slab probability and log marginal density per entry (w per entry, in [0, 1])."""

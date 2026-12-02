@@ -69,7 +69,12 @@ not identical with ebnm's.
 :class:`~cebmf_torch.flash.GroupPrior` fits a separate prior per group of
 entries, like ebnm's ``ebnm_group``. On the loadings of stacked data (rows from
 several cell lines, say) each group gets its own sparsity and scale, so a factor
-can be strong in one group and absent from another.
+can be strong in one group and absent from another. For the point priors, all
+groups are fitted at once: one Newton iteration per group on (logit w, slab
+parameter), each pass over the entries serving all groups, with its own line
+search and stopping rule. This converges in a few steps where one L-BFGS run
+over all groups' parameters needed hundreds of evaluations (and stopped at its
+iteration cap); ``_PointFamily.grouped_solver = "lbfgs"`` restores that solver.
 
 Residual variance
 -----------------

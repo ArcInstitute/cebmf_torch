@@ -4,6 +4,7 @@ Reference values come from tests/fixtures/generate_flash_reference.R (ebnm 1.1-4
 flashier 1.0.60).
 """
 
+import dataclasses
 import json
 import math
 import os
@@ -94,8 +95,48 @@ def test_group_prior_with_one_group_equals_base():
     base = get_prior("point_normal")
     a = base(x, s, output_lfsr=True)
     b = GroupPrior(base, torch.zeros(len(x), dtype=torch.long))(x, s, output_lfsr=True)
-    torch.testing.assert_close(a.mean, b.mean)
-    assert float(a.log_lik) == pytest.approx(float(b.log_lik))
+    # Same optimum; the grouped fit uses another solver (Newton), and on this flat optimum
+    # the parameters agree to about 1e-7.
+    assert float(b.log_lik) >= float(a.log_lik) - 1e-9
+    assert float(a.log_lik) == pytest.approx(float(b.log_lik), abs=1e-8)
+    torch.testing.assert_close(a.mean, b.mean, rtol=1e-5, atol=1e-5)
+
+
+@pytest.fixture
+def grouped_solver():
+    from cebmf_torch.flash import ebnm as E
+
+    yield E
+    E._PointFamily.grouped_solver = "newton"
+
+
+@pytest.mark.parametrize("family", ["point_laplace", "point_normal", "point_exponential"])
+def test_grouped_newton_at_least_as_good_as_lbfgs(grouped_solver, family):
+    """The grouped Newton solver (default) reaches L-BFGS's log-likelihood or better, cold and
+    warm, with groups at both boundaries (w = 0 and w = 1) and in between."""
+    E = grouped_solver
+    rng = np.random.default_rng(3)
+    n, wtrue = 800, [0.0, 0.003, 0.05, 0.3, 0.7, 1.0, 0.0, 0.15]
+    xs, ss, gs = [], [], []
+    for j, w in enumerate(wtrue):
+        s = rng.uniform(0.5, 1.5, n)
+        th = np.where(rng.random(n) < w, rng.laplace(0, 1 + 0.4 * j, n), 0.0)
+        xs.append(th + rng.normal(0, s)), ss.append(s), gs.append(np.full(n, j))
+    x, s, grp = (torch.tensor(np.concatenate(v)) for v in (xs, ss, gs))
+    if family == "point_exponential":
+        x = x.abs()
+    gp = GroupPrior(get_prior(family), grp)
+    E._PointFamily.grouped_solver = "lbfgs"
+    cold_l = gp(x, s)
+    # warm start: the L-BFGS fit, with groups 0 and 3 set to spike only
+    gi = type(cold_l.g)([dataclasses.replace(g, w=0.0) if j in (0, 3) else g for j, g in enumerate(cold_l.g.g)])
+    warm_l = gp(x, s, g_init=gi)
+    E._PointFamily.grouped_solver = "newton"
+    cold_n = gp(x, s)
+    warm_n = gp(x, s, g_init=gi)
+    assert float(cold_n.log_lik) >= float(cold_l.log_lik) - 1e-6
+    assert float(warm_n.log_lik) >= float(warm_l.log_lik) - 1e-6
+    assert float(warm_n.log_lik) >= float(gp(x, s, g_init=gi, fix_g=True).log_lik) - 1e-9
 
 
 def test_group_prior_fits_groups_separately():
