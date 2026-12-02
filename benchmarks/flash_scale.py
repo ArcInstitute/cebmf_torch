@@ -3,12 +3,14 @@
 Simulates G row groups (e.g. cell lines) stacked into an N x P matrix with a
 residual SD per (group, column), group intercepts, sparse factors and missing
 column blocks per group; fits group intercepts, then greedy factors and a
-backfit with ``var_type="group_column"``. Reports seconds per stage and peak
-GPU memory.
+backfit, by default with ``var_type="group_column"`` (``--var-type`` selects
+another noise model fitted to the same data, e.g. ``kronecker`` to time flashier's
+``var_type = c(1, 2)``). Reports seconds per stage and per iteration and peak GPU
+memory.
 
 Usage:
     uv run python benchmarks/flash_scale.py --n-per-group 7700 --groups 15 --genes 8000 \
-        --kmax 20 --backfit-maxiter 20 [--dtype float32]
+        --kmax 20 --backfit-maxiter 20 [--dtype float32] [--var-type kronecker]
 """
 
 import argparse
@@ -37,6 +39,9 @@ def simulate(G, n, P, K, missing, seed):
     return Y, groups
 
 
+VAR_TYPES = {"group_column": "group_column", "column": 2, "row": 1, "constant": 0, "kronecker": (1, 2)}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--groups", type=int, default=15)
@@ -51,6 +56,12 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--group-prior", action="store_true", help="separate prior per group on the loadings")
     ap.add_argument("--unbatched", action="store_true", help="fit group priors in a loop (for comparison)")
+    ap.add_argument(
+        "--var-type",
+        default="group_column",
+        choices=list(VAR_TYPES),
+        help="noise model to fit (the data always have one SD per (group, gene))",
+    )
     ap.add_argument("--device", default="cuda", help="cuda (default; fails without a GPU) or cpu")
     a = ap.parse_args()
 
@@ -65,7 +76,9 @@ def main():
     sync = torch.cuda.synchronize if dev == "cuda" else (lambda: None)
 
     t0 = time.perf_counter()
-    fl = Flash(Y, var_type="group_column", row_groups=groups, dtype=getattr(torch, a.dtype), device=dev, verbose=1)
+    fl = Flash(
+        Y, var_type=VAR_TYPES[a.var_type], row_groups=groups, dtype=getattr(torch, a.dtype), device=dev, verbose=1
+    )
     del Y
     fl.add_intercept(groups=True)
     sync()
@@ -80,12 +93,14 @@ def main():
     sync()
     out["greedy_s"] = time.perf_counter() - t0
     out["greedy_iterations"] = sum(h.get("iterations", 0) for h in fl.history if h["step"] == "greedy")
+    out["greedy_s_per_iteration"] = out["greedy_s"] / max(out["greedy_iterations"], 1)
 
     t0 = time.perf_counter()
     fl.backfit(maxiter=a.backfit_maxiter)
     sync()
     out["backfit_s"] = time.perf_counter() - t0
     out["backfit_iterations"] = fl.history[-1]["iterations"]
+    out["backfit_s_per_iteration"] = out["backfit_s"] / max(out["backfit_iterations"], 1)
     out["K"] = fl.K
     out["elbo"] = fl.obj
     if dev == "cuda":

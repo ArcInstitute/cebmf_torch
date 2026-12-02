@@ -9,6 +9,7 @@ kind               tau_ij                      flashier equivalent
 ``"row"``          tau_i                       ``var_type = 1``
 ``"column"``       tau_j                       ``var_type = 2``
 ``"group_column"`` tau_{g(i), j}               none (new)
+``"kronecker"``    tau_i^(1) tau_j^(2)         ``var_type = c(1, 2)``
 ``"full"``         tau_ij (fixed only)         ``S`` matrix, ``var_type = NULL``
 =================  ==========================  ======================
 
@@ -17,6 +18,11 @@ Every kind except ``"full"`` can be estimated (the maximum-likelihood update
 standard errors. ``"group_column"`` gives each (row group, column) pair its own
 variance, e.g. one residual SD per (cell line, gene) when rows from several
 cell lines are stacked.
+
+``"kronecker"`` stores ``tau = cat(tau1, tau2)`` (length N + P) and is estimated
+only (by alternating updates, see :meth:`Flash._kron_estimate_tau`); it has no
+per-cell sufficient statistics, so ``add_sq`` and ``add_outer`` do nothing for
+it and the expected squared residuals are handled by the engine.
 
 All cell reductions take row blocks of the residual matrix ``R`` (zero at
 missing entries) and of the observed mask ``Z`` so that no extra N x P buffer
@@ -30,7 +36,7 @@ import math
 import torch
 from torch import Tensor
 
-KINDS = ("constant", "row", "column", "group_column", "full")
+KINDS = ("constant", "row", "column", "group_column", "full", "kronecker")
 _LOG_2PI = math.log(2.0 * math.pi)
 
 
@@ -56,6 +62,8 @@ class Noise:
             raise ValueError(f"noise kind must be one of {KINDS}, got {kind!r}")
         if kind == "full" and estimate:
             raise ValueError("a full (N x P) precision matrix can only be fixed, not estimated")
+        if kind == "kronecker" and not estimate:
+            raise ValueError("Kronecker precisions can only be estimated, not fixed")
         self.kind, self.N, self.P, self.estimate = kind, N, P, estimate
         self.dtype, self.device = dtype, device
         self.row_groups = None
@@ -84,12 +92,24 @@ class Noise:
             "column": (self.P,),
             "group_column": (self.G, self.P),
             "full": (self.N, self.P),
+            "kronecker": (self.N + self.P,),
         }[self.kind]
 
     @property
     def stat_shape(self) -> tuple:
-        """Shape of the residual sums of squares (scalar for ``full``: tau-weighted)."""
+        """Shape of the residual sums of squares (scalar for ``full``: tau-weighted; unused
+        for ``kronecker``)."""
+        return () if self.kind in ("full", "kronecker") else self.cell_shape
+
+    @property
+    def count_shape(self) -> tuple:
+        """Shape of the observed-entry counts: per cell, rows then columns for ``kronecker``."""
         return () if self.kind == "full" else self.cell_shape
+
+    def split(self, t: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        """(tau1, tau2) of a Kronecker precision vector (default: the current tau)."""
+        t = self.tau if t is None else t
+        return t[: self.N], t[self.N :]
 
     def zeros_stat(self) -> Tensor:
         return torch.zeros(self.stat_shape, dtype=torch.float64, device=self.device)
@@ -108,6 +128,9 @@ class Noise:
         if k == "group_column":
             g = self.row_groups[r0:r1]
             return (M @ (t * v[None, :]).T).gather(1, g[:, None]).squeeze(1)
+        if k == "kronecker":
+            t1, t2 = self.split(t)
+            return t1[r0:r1] * (M @ (t2 * v))
         return (M * t[r0:r1]) @ v
 
     def wrmatvec(self, M: Tensor, r0: int, r1: int, u: Tensor, tau: Tensor | None = None) -> Tensor:
@@ -125,6 +148,9 @@ class Noise:
             onehot = torch.zeros(r1 - r0, self.G, dtype=M.dtype, device=M.device)
             onehot.scatter_(1, g[:, None], u[:, None])
             return (t * (onehot.T @ M)).sum(0)
+        if k == "kronecker":
+            t1, t2 = self.split(t)
+            return t2 * (M.T @ (t1[r0:r1] * u))
         return (M * t[r0:r1]).T @ u
 
     # ------------------------------------------------------------ statistics
@@ -139,6 +165,8 @@ class Noise:
             out += Rb.square().sum(0, dtype=torch.float64)
         elif k == "group_column":
             out.index_add_(0, self.row_groups[r0:r1], Rb.square().to(torch.float64))
+        elif k == "kronecker":
+            return
         else:
             out += (Rb.square() * self.tau[r0:r1]).sum(dtype=torch.float64)
 
@@ -156,6 +184,8 @@ class Noise:
             onehot = torch.zeros(r1 - r0, self.G, dtype=Zb.dtype, device=Zb.device)
             onehot.scatter_(1, g[:, None], a[:, None])
             out += ((onehot.T @ Zb) * b[None, :]).to(torch.float64)
+        elif k == "kronecker":
+            return
         else:
             out += (a @ ((Zb * self.tau[r0:r1]) @ b)).to(torch.float64)
 
@@ -169,6 +199,9 @@ class Noise:
             out += Zb.sum(0, dtype=torch.float64)
         elif k == "group_column":
             out.index_add_(0, self.row_groups[r0:r1], Zb.to(torch.float64))
+        elif k == "kronecker":
+            out[r0:r1] += Zb.sum(1, dtype=torch.float64)
+            out[self.N :] += Zb.sum(0, dtype=torch.float64)
         else:
             out += Zb.sum(dtype=torch.float64)
 
@@ -181,6 +214,8 @@ class Noise:
         """Maximum-likelihood update of tau from expected residual sums of squares."""
         if not self.estimate:
             return
+        if self.kind == "kronecker":
+            raise RuntimeError("Kronecker precisions are estimated by Flash._kron_estimate_tau")
         n = self.counts
         tau = n / ER2.clamp_min(torch.finfo(torch.float64).eps)
         self.tau = torch.where(n > 0, tau, torch.ones_like(tau)).to(self.dtype)
@@ -190,6 +225,14 @@ class Noise:
         if self.kind == "full":
             n = self.counts
             return -0.5 * (n * _LOG_2PI - self.log_tau_full + ER2)
+        if self.kind == "kronecker":
+            # flashier calc.obj: at the estimate, sum_ij tau_ij E[R_ij^2] = n (number observed).
+            n = self.counts
+            tau = self.tau.to(torch.float64)
+            obs = n > 0
+            log_tau = torch.where(obs, torch.log(torch.where(obs, tau, torch.ones_like(tau))), torch.zeros_like(tau))
+            n_obs = n[: self.N].sum()
+            return -0.5 * (n_obs * (_LOG_2PI + 1.0) - (n * log_tau).sum())
         n = self.counts
         tau = self.tau.to(torch.float64)
         obs = n > 0
@@ -198,13 +241,17 @@ class Noise:
 
     def var_from_tau(self) -> float:
         """Total residual variance over observed entries (for the PVE)."""
-        if self.kind == "full":
-            raise RuntimeError("use Flash._full_var_from_tau for 'full' noise")
+        if self.kind in ("full", "kronecker"):
+            raise RuntimeError(f"the residual variance of {self.kind!r} noise is computed by Flash.result")
         n = self.counts
         tau = self.tau.to(torch.float64)
         return float(torch.where(n > 0, n / tau, torch.zeros_like(tau)).sum())
 
-    def residual_sd(self) -> Tensor | None:
+    def residual_sd(self) -> Tensor | tuple[Tensor, Tensor] | None:
+        """SD per cell; for ``kronecker`` the pair (row SDs, column SDs), whose product is
+        the SD of an entry (the split of the scale between them is arbitrary)."""
         if self.kind == "full":
             return None
+        if self.kind == "kronecker":
+            return tuple(1.0 / t.sqrt() for t in self.split())
         return 1.0 / self.tau.sqrt()

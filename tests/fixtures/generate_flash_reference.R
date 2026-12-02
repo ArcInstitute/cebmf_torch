@@ -59,6 +59,8 @@ summarise_fit <- function(fl) {
   list(
     n_factors = fl$n_factors, elbo = fl$elbo, pve = as.numeric(fl$pve),
     residuals_sd = if (is.list(fl$residuals_sd)) NULL else as.numeric(fl$residuals_sd),
+    # Kronecker variance: list(row SDs, column SDs), identified only up to a scale.
+    residuals_sd_kron = if (is.list(fl$residuals_sd)) lapply(fl$residuals_sd, as.numeric) else NULL,
     L_pm = unname(fl$L_pm), F_pm = unname(fl$F_pm),
     L_psd = unname(fl$L_psd), F_psd = unname(fl$F_psd),
     L_lfsr = if (is.null(fl$L_lfsr)) NULL else unname(fl$L_lfsr),
@@ -75,6 +77,20 @@ simulate <- function(N, P, K, seed, missing = 0) {
   E <- matrix(rnorm(N * P), N, P) * outer(row_sd, rep(1, P)) * 0.6 +
        matrix(rnorm(N * P), N, P) * outer(rep(1, N), col_sd) * 0.6
   Y <- L %*% t(F) + E + outer(rep(1, N), rnorm(P, 0, 0.5))
+  if (missing > 0) Y[runif(N * P) < missing] <- NA
+  Y
+}
+
+# Kronecker noise: SD_ij = row_sd_i * col_sd_j. Factor strengths are well separated
+# (loadings scaled by 2.5, 2, ...), so that the greedy order does not depend on the random
+# start of the rank-one initialisation (flashier uses R's RNG, cebmf_torch torch's).
+simulate_kron <- function(N, P, K, seed, missing = 0) {
+  set.seed(seed)
+  L <- matrix(rnorm(N * K) * (runif(N * K) < 0.3), N, K)
+  L <- L %*% diag(seq(2.5, by = -0.5, length.out = K), K)
+  F <- matrix(rnorm(P * K) * (runif(P * K) < 0.5), P, K)
+  sd <- outer(runif(N, 0.5, 1.5), runif(P, 0.3, 1.2))
+  Y <- L %*% t(F) + matrix(rnorm(N * P), N, P) * sd + outer(rep(1, N), rnorm(P, 0, 0.5))
   if (missing > 0) Y[runif(N * P) < missing] <- NA
   Y
 }
@@ -108,6 +124,9 @@ set.seed(14)
 Y4 <- Y3
 Y4[!is.na(Y4)] <- Y4[!is.na(Y4)] + rnorm(sum(!is.na(Y4)), 0, 0.1)
 
+Y5 <- simulate_kron(120, 60, 3, seed = 15)
+Y6 <- simulate_kron(150, 80, 4, seed = 16, missing = 0.15)
+
 data(gtex)
 gtex_sub <- gtex[1:300, ]
 
@@ -117,7 +136,10 @@ flash_cases <- list(
            intercept = TRUE),
   run_case("missing_vt1_pn", Y3, var_type = 1L),
   run_case("known_S_pn", Y4, S = S4, var_type = NULL),
-  run_case("gtex_vt2_pn", gtex_sub, var_type = 2L, Kmax = 4)
+  run_case("gtex_vt2_pn", gtex_sub, var_type = 2L, Kmax = 4),
+  run_case("dense_kron_pn", Y5, var_type = c(1L, 2L)),
+  run_case("missing_kron_pl_intercept", Y6, var_type = c(1L, 2L), prior = ebnm_point_laplace,
+           intercept = TRUE)
 )
 write_json(flash_cases, file.path(out_dir, "flash_reference.json"),
            digits = NA, auto_unbox = TRUE, matrix = "rowmajor", null = "null")

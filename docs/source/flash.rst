@@ -75,11 +75,23 @@ Residual variance
 -----------------
 
 ``var_type`` follows flashier: ``0`` (constant), ``1`` (per row), ``2`` (per
-column). In addition, ``var_type="group_column"`` estimates one variance per
-(row group, column), given ``row_groups``. With known standard errors ``S``
-(scalar, row or column vector, or matrix) and ``var_type=None`` the noise is
-fixed. Combining known and estimated variance (flashier's "noisy" variance
-types) is not implemented yet.
+column) and ``(1, 2)`` (Kronecker, flashier's ``c(1, 2)``: the precision of entry
+(i, j) is :math:`\tau_{ij} = \tau^{(1)}_i \tau^{(2)}_j`). In addition,
+``var_type="group_column"`` estimates one variance per (row group, column), given
+``row_groups``. With known standard errors ``S`` (scalar, row or column vector, or
+matrix) and ``var_type=None`` the noise is fixed. Combining known and estimated
+variance (flashier's "noisy" variance types) is not implemented yet.
+
+As in flashier, the Kronecker precisions are estimated by alternating
+:math:`\tau^{(1)}_i = n_i / \sum_j \tau^{(2)}_j E[R_{ij}^2]` and
+:math:`\tau^{(2)}_j = p_j / \sum_i \tau^{(1)}_i E[R_{ij}^2]` (:math:`n_i`,
+:math:`p_j`: observed entries in row i and column j) after every factor update,
+warm-started at the current values. Only the product :math:`\tau^{(1)}_i
+\tau^{(2)}_j` is identified, so ``residuals_sd`` is a pair (row SDs, column SDs)
+whose outer product gives the SD of each entry. These updates need the expected
+squared residuals entry by entry, so the engine keeps one more N x P matrix (the
+posterior-variance part of :math:`E[R^2]`) and makes a few passes over the data
+per update.
 
 Stacked data sets
 -----------------
@@ -132,4 +144,4 @@ temporary memory. Use ``dtype=torch.float64`` (default) when ELBO differences
 matter: flashier's convergence tolerance is :math:`\sqrt{\epsilon}\,NP`.
 
 Not implemented yet: tensors, low-rank or sparse data input, posterior
-samplers, Kronecker and "noisy" variance types, parallel backfits and timeouts.
+samplers, "noisy" variance types, parallel backfits and timeouts.

@@ -59,7 +59,7 @@ class FlashResult:
     L_lfsr: np.ndarray | None
     F_lfsr: np.ndarray | None
     pve: np.ndarray
-    residuals_sd: np.ndarray | None
+    residuals_sd: np.ndarray | tuple[np.ndarray, np.ndarray] | None
     fitted_g: list
     fixed: list
     history: list = field(default_factory=list)
@@ -98,8 +98,9 @@ class Flash:
         estimated variances is not implemented.
     var_type : int, str or None
         0 / ``"constant"``, 1 / ``"row"``, 2 / ``"column"`` (flashier codes),
-        ``"group_column"`` (one variance per (row group, column); needs
-        ``row_groups``), or None when ``S`` is given.
+        ``(1, 2)`` / ``"kronecker"`` (tau_ij = tau1_i tau2_j, flashier
+        ``var_type = c(1, 2)``), ``"group_column"`` (one variance per (row
+        group, column); needs ``row_groups``), or None when ``S`` is given.
     row_groups : array-like or None
         (N,) labels of row groups (any hashable values). Used by
         ``var_type="group_column"`` and by :meth:`add_intercept`.
@@ -126,7 +127,7 @@ class Flash:
         self,
         data,
         S=None,
-        var_type: int | str | None = 0,
+        var_type: int | str | tuple | list | None = 0,
         row_groups=None,
         dtype: torch.dtype = torch.float64,
         device=None,
@@ -171,7 +172,12 @@ class Flash:
             self.row_groups = torch.as_tensor(inv, device=self.device).long()
 
         # Noise structure.
-        vt = {0: "constant", 1: "row", 2: "column"}.get(var_type, var_type)
+        if isinstance(var_type, (list, tuple, np.ndarray)):
+            if sorted(int(v) for v in var_type) != [1, 2]:
+                raise ValueError("the only multi-dimensional var_type is (1, 2) (Kronecker)")
+            vt = "kronecker"
+        else:
+            vt = {0: "constant", 1: "row", 2: "column"}.get(var_type, var_type)
         if S is not None:
             if vt is not None:
                 raise NotImplementedError(
@@ -196,8 +202,10 @@ class Flash:
                 raise ValueError("S must be a scalar, a vector of length N or P, or an N x P matrix")
             self.noise = Noise(kind, self.N, self.P, estimate=False, dtype=dtype, device=self.device, tau=tau)
         else:
-            if vt not in ("constant", "row", "column", "group_column"):
-                raise ValueError("var_type must be 0, 1, 2, 'constant', 'row', 'column' or 'group_column'")
+            if vt not in ("constant", "row", "column", "group_column", "kronecker"):
+                raise ValueError(
+                    "var_type must be 0, 1, 2, (1, 2), 'constant', 'row', 'column', 'kronecker' or 'group_column'"
+                )
             self.noise = Noise(
                 vt, self.N, self.P, estimate=True, dtype=dtype, device=self.device, row_groups=self.row_groups
             )
@@ -227,10 +235,14 @@ class Flash:
         self.checkpoint_extra: dict = {}
 
         self.R = self.Y.clone()
+        # Kronecker noise: W = sum_k Z * (E[l_k^2] E[f_k^2]' - E[l_k]^2 E[f_k]^2') (N x P) and the
+        # moments each factor last contributed to it (W_rec: l2, l^2, f2, f^2).
+        self.kron = self.noise.kind == "kronecker"
+        self.W = torch.zeros_like(self.Y) if self.kron else None
+        self.W_rec = [self.L.clone(), self.L.clone(), self.F.clone(), self.F.clone()]
         self.R2 = self.noise.zeros_stat()  # sum of R^2 per cell (tau-weighted for 'full')
 
-        counts = self.noise.zeros_stat() if self.noise.kind != "full" else torch.zeros((), dtype=torch.float64)
-        counts = counts.to(self.device)
+        counts = torch.zeros(self.noise.count_shape, dtype=torch.float64, device=self.device)
         log_tau = None
         for r0, r1 in self.blocks:
             self.noise.add_counts(counts, self._Zb(r0, r1), r0, r1)
@@ -277,7 +289,13 @@ class Flash:
             Rb.masked_fill_(~self.Z[r0:r1], 0.0)
 
     def _variance_term(self, k: int) -> Tensor:
-        """Per-cell sums of Z_ij Var(l_ik f_jk) = Z_ij (E[l^2] E[f^2] - E[l]^2 E[f]^2)."""
+        """Per-cell sums of Z_ij Var(l_ik f_jk) = Z_ij (E[l^2] E[f^2] - E[l]^2 E[f]^2).
+
+        For Kronecker noise, brings factor k's part of the N x P buffer W up to date instead.
+        """
+        if self.kron:
+            self._kron_sync([k])
+            return self.noise.zeros_stat()
         l2, f2 = self.L2[:, k], self.F2[:, k]
         ll, ff = self.L[:, k].square(), self.F[:, k].square()
         out = self.noise.zeros_stat()
@@ -290,12 +308,79 @@ class Flash:
         return out
 
     def _data_loglik(self) -> Tensor:
-        return self.noise.loglik(self._ER2())
+        return self.noise.loglik(None if self.kron else self._ER2())
 
     def _update_tau_and_obj(self, update_tau: bool = True) -> None:
         if update_tau:
-            self.noise.update(self._ER2())
+            if self.kron:
+                self._kron_estimate_tau()
+            else:
+                self.noise.update(self._ER2())
         self.obj = float(self.KL.sum() + self._data_loglik())
+
+    # ------------------------------------------------------- Kronecker noise
+    def _kron_moments(self) -> list[Tensor]:
+        return [self.L2, self.L.square(), self.F2, self.F.square()]
+
+    def _kron_sync(self, ks: list[int]) -> None:
+        """Update W for factors ks: add their current variance terms, remove the recorded ones."""
+        cur = self._kron_moments()
+        ks = [k for k in ks if not all(torch.equal(c[:, k], r[:, k]) for c, r in zip(cur, self.W_rec, strict=True))]
+        if not ks:
+            return
+        idx = torch.as_tensor(ks, dtype=torch.long, device=self.device)
+        l2n, lln, f2n, ffn = (c[:, idx] for c in cur)
+        l2o, llo, f2o, ffo = (r[:, idx] for r in self.W_rec)
+        A = torch.cat([l2n, -lln, -l2o, llo], 1)
+        B = torch.cat([f2n, ffn, f2o, ffo], 1)
+        for r0, r1 in self.blocks:
+            Wb = self.W[r0:r1]
+            Wb.addmm_(A[r0:r1], B.T)
+            Wb.masked_fill_(~self.Z[r0:r1], 0.0)
+        for c, r in zip(cur, self.W_rec, strict=True):
+            r[:, idx] = c[:, idx]
+
+    def _kron_rebuild(self) -> None:
+        """Recompute W from all factors (removes accumulated rounding error)."""
+        cur = self._kron_moments()
+        self.W_rec = [c.clone() for c in cur]
+        A = torch.cat([cur[0], -cur[1]], 1)
+        B = torch.cat([cur[2], cur[3]], 1)
+        for r0, r1 in self.blocks:
+            self.W[r0:r1] = (A[r0:r1] @ B.T).masked_fill_(~self.Z[r0:r1], 0.0)
+
+    def _kron_estimate_tau(self, tol: float | None = None, maxiter: int = 100) -> None:
+        """flashier estimate.kronecker.tau: alternate tau1 = n_i / sum_j tau2_j E[R_ij^2] and
+        tau2 = p_j / sum_i tau1_i E[R_ij^2] (R^2 floored at sqrt(eps)), warm-started at the
+        current tau, until the largest change of the L2-normalised vectors, relative to the
+        largest precision, is at most ``tol`` (default sqrt(eps))."""
+        tol = math.sqrt(_DBL_EPS) if tol is None else tol
+        floor = math.sqrt(_DBL_EPS)
+        nz = self.noise
+        n1, n2 = (c.to(self.dtype) for c in nz.split(nz.counts))
+        t1, t2 = (t.clone() for t in nz.split())
+
+        def er2(r0, r1):
+            return self.R[r0:r1].square().clamp_min_(floor).add_(self.W[r0:r1])
+
+        def unit(v):
+            nv = v.norm()
+            return v / nv if nv > 0 else v
+
+        for _ in range(maxiter):
+            o1, o2 = t1, t2
+            s1 = torch.empty(self.N, dtype=self.dtype, device=self.device)
+            for r0, r1 in self.blocks:
+                s1[r0:r1] = er2(r0, r1) @ t2
+            t1 = torch.where(n1 > 0, n1 / s1, torch.zeros_like(s1))
+            s2 = torch.zeros(self.P, dtype=self.dtype, device=self.device)
+            for r0, r1 in self.blocks:
+                s2 += er2(r0, r1).T @ t1[r0:r1]
+            t2 = torch.where(n2 > 0, n2 / s2, torch.zeros_like(s2))
+            chg = max(float((unit(t1) - unit(o1)).abs().max()), float((unit(t2) - unit(o2)).abs().max()))
+            if chg / max(float(t1.max()), float(t2.max())) <= tol:
+                break
+        nz.tau = torch.cat([t1, t2])
 
     def obj_valid(self) -> bool:
         return all(self.is_valid)
@@ -309,6 +394,9 @@ class Flash:
         self.F2 = torch.cat([self.F2, fv.square()[:, None]], 1)
         self.KL = torch.cat([self.KL, self.KL.new_zeros(1, 2)], 0)
         self.V = torch.cat([self.V, self.noise.zeros_stat()[None]], 0)
+        # A new factor has l2 = l^2 and f2 = f^2, so it adds nothing to W.
+        lv2, fv2 = lv.square()[:, None], fv.square()[:, None]
+        self.W_rec = [torch.cat([r, v], 1) for r, v in zip(self.W_rec, (lv2, lv2, fv2, fv2), strict=True)]
         self.g.append([None, None])
         self.ebnm.append(list(ebnm_pair))
         self.is_zero.append(bool((lv == 0).all() or (fv == 0).all()))
@@ -320,6 +408,11 @@ class Flash:
     def _drop(self, ks: list[int]) -> None:
         keep = [k for k in range(self.K) if k not in set(ks)]
         idx = torch.as_tensor(keep, dtype=torch.long, device=self.device)
+        if self.kron:
+            for M in (self.L, self.F, self.L2, self.F2):
+                M[:, ks] = 0.0
+            self._kron_sync(list(ks))
+        self.W_rec = [r[:, idx] for r in self.W_rec]
         self.L, self.F = self.L[:, idx], self.F[:, idx]
         self.L2, self.F2 = self.L2[:, idx], self.F2[:, idx]
         self.KL, self.V = self.KL[idx], self.V[idx]
@@ -357,6 +450,8 @@ class Flash:
         self.g[k] = snap["g"]
         self.is_zero[k], self.is_valid[k] = snap["is_zero"], snap["is_valid"]
         self.noise.tau, self.R2, self.obj = snap["tau"], snap["R2"], snap["obj"]
+        if self.kron:
+            self._kron_sync([k])
 
     def _snapshot_all(self) -> dict:
         return {
@@ -381,6 +476,8 @@ class Flash:
         self.is_zero, self.is_valid = snap["is_zero"], snap["is_valid"]
         self.noise.tau, self.R2, self.obj = snap["tau"], snap["R2"], snap["obj"]
         self._recompute_R()
+        if self.kron:
+            self._kron_rebuild()
 
     # ------------------------------------------------------- one-factor update
     def _side_args(self, k: int, n: int) -> tuple[Tensor, Tensor]:
@@ -726,8 +823,11 @@ class Flash:
             t = self.noise.tau
             self.noise.tau = (t + beta * (t - old["tau"])).clamp_min(1e-10)
         self._recompute_R()
-        for k in range(self.K):
-            self.V[k] = self._variance_term(k)
+        if self.kron:
+            self._kron_rebuild()
+        else:
+            for k in range(self.K):
+                self.V[k] = self._variance_term(k)
         self._refresh_R2()
 
     def nullcheck(self, kset=None, remove: bool = True, tol: float | None = None) -> Flash:
@@ -762,6 +862,8 @@ class Flash:
             M[:, k] = 0.0
         self.KL[k] = 0.0
         self.V[k] = 0.0
+        if self.kron:
+            self._kron_sync([k])
         self.g[k] = [None, None]
         self.is_zero[k] = True
         self._refresh_R2()
@@ -816,6 +918,7 @@ class Flash:
                 self.L2[mask, k] = self.L[mask, k].square()
             else:
                 self.F2[mask, k] = self.F[mask, k].square()
+            self.V[k] = self._variance_term(k)
         return self
 
     def add_intercept(self, groups: bool = False, ebnm="normal", backfit: bool = True) -> list[int]:
@@ -917,6 +1020,8 @@ class Flash:
         fl.history = list(state["history"])
         fl.checkpoint_extra = state["extra"]
         fl._recompute_R()
+        if fl.kron:
+            fl._kron_rebuild()
         fl._refresh_R2()
         fl._update_tau_and_obj(update_tau=False)
         if abs(fl.obj - state["obj"]) > 1e-6 * max(1.0, abs(state["obj"])):
@@ -958,10 +1063,15 @@ class Flash:
         if self.noise.kind == "full":
             t = self.noise.tau
             var_tau = float(torch.where(self.Z, 1.0 / torch.where(self.Z, t, 1.0), 0.0).sum(dtype=torch.float64))
+        elif self.kron:
+            v1, v2 = (torch.where(t > 0, 1.0 / torch.where(t > 0, t, 1.0), 0.0) for t in self.noise.split())
+            var_tau = sum(float(v1[r0:r1] @ (self._Zb(r0, r1) @ v2)) for r0, r1 in self.blocks)
         else:
             var_tau = self.noise.var_from_tau()
         pve = Sk / (Sk.sum() + var_tau) if self.K else np.zeros(0)
         rsd = self.noise.residual_sd()
+        if rsd is not None:
+            rsd = tuple(np64(r) for r in rsd) if isinstance(rsd, tuple) else np64(rsd)
         fixed = []
         for fx in self.fix:
             fixed.append(None if fx is None else ("loadings" if fx[0] == 0 else "factors", np64(fx[1]).astype(bool)))
@@ -975,7 +1085,7 @@ class Flash:
             L_lfsr=L_lfsr,
             F_lfsr=F_lfsr,
             pve=pve,
-            residuals_sd=None if rsd is None else np64(rsd),
+            residuals_sd=rsd,
             fitted_g=[list(gk) for gk in self.g],
             fixed=fixed,
             history=list(self.history),

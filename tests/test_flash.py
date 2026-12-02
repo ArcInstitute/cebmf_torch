@@ -142,6 +142,10 @@ def test_flash_matches_flashier(case):
     np.testing.assert_allclose(res.pve, case["pve"], atol=2e-3)
     if case["residuals_sd"]:
         np.testing.assert_allclose(res.residuals_sd, case["residuals_sd"], rtol=1e-3)
+    if case.get("residuals_sd_kron"):
+        # Row and column SDs are identified only up to a common scale: compare the products.
+        rows, cols = (np.array(v) for v in case["residuals_sd_kron"])
+        np.testing.assert_allclose(np.outer(*res.residuals_sd), np.outer(rows, cols), rtol=1e-3)
 
     # Factors come in the same (greedy) order as in flashier; signs may differ.
     assert (_abs_cos(F_r, res.F_pm) > 0.99).all()
@@ -318,3 +322,74 @@ def test_load_rejects_other_data(tmp_path):
         Flash.load(str(ck), Y[:-1], var_type=2, device="cpu", verbose=0)
     with pytest.raises(ValueError):
         Flash.load(str(ck), Y, var_type=0, device="cpu", verbose=0)
+
+
+# ------------------------------------------------------------------ Kronecker noise
+def _kron_data(seed=0, N=90, P=40, K=2, missing=0.1):
+    rng = np.random.default_rng(seed)
+    L = rng.normal(size=(N, K)) * (rng.random((N, K)) < 0.4) * 2
+    F = rng.normal(size=(P, K)) * (rng.random((P, K)) < 0.5)
+    sd = np.outer(rng.uniform(0.5, 1.5, N), rng.uniform(0.3, 1.2, P))
+    Y = L @ F.T + rng.normal(size=(N, P)) * sd
+    Y[rng.random((N, P)) < missing] = np.nan
+    return Y
+
+
+def _kron_W(fl):
+    """W recomputed from scratch: Z * (L2 F2' - L^2 F^2')."""
+    W = fl.L2 @ fl.F2.T - fl.L.square() @ fl.F.square().T
+    return W.masked_fill(~fl.Z, 0.0)
+
+
+@pytest.mark.parametrize("var_type", [(1, 2), [2, 1], "kronecker"])
+def test_kronecker_var_type_spellings(var_type):
+    fl = Flash(_kron_data(), var_type=var_type, device="cpu", verbose=0)
+    assert fl.noise.kind == "kronecker"
+    assert fl.noise.tau.shape == (fl.N + fl.P,)
+
+
+def test_kronecker_bookkeeping_and_fixed_point():
+    """W tracks the factors through greedy, backfit (with extrapolation) and nullcheck, and the
+    estimated tau satisfies the moment equations sum_j tau_ij E[R_ij^2] = n_i (and for columns)."""
+    fl = Flash(_kron_data(seed=1), var_type=(1, 2), device="cpu", verbose=0)
+    fl.add_intercept()
+    fl.greedy(Kmax=4, ebnm="point_laplace")
+    torch.testing.assert_close(fl.W, _kron_W(fl))
+    fl.backfit().nullcheck()
+    assert len(fl.W_rec[0].T) == fl.K
+    torch.testing.assert_close(fl.W, _kron_W(fl))
+    fl._update_tau_and_obj()
+    t1, t2 = fl.noise.split()
+    ER2 = (fl.R.square() + fl.W).masked_fill(~fl.Z, 0.0)
+    n1, n2 = fl.noise.split(fl.noise.counts)
+    torch.testing.assert_close(t1 * (ER2 @ t2), n1, rtol=1e-5, atol=0)
+    torch.testing.assert_close(t2 * (ER2.T @ t1), n2, rtol=1e-5, atol=0)
+    # The closed-form ELBO equals the direct expected log-likelihood at the fixed point.
+    tau = torch.outer(t1, t2)
+    direct = -0.5 * torch.where(fl.Z, math.log(2 * math.pi) - torch.log(tau) + tau * ER2, 0.0).sum()
+    assert float(fl.KL.sum() + direct) == pytest.approx(fl.obj, abs=1e-4)
+    rows, cols = fl.result().residuals_sd
+    assert rows.shape == (fl.N,) and cols.shape == (fl.P,)
+
+
+def test_kronecker_save_load(tmp_path):
+    Y = _kron_data(seed=2)
+    kw = {"var_type": (1, 2), "device": "cpu", "verbose": 0}
+    fl = Flash(Y, **kw).greedy(Kmax=3)
+    fl.backfit(maxiter=3)
+    ck = tmp_path / "fit.pt"
+    fl.save(str(ck))
+    back = Flash.load(str(ck), Y, **kw)
+    assert back.obj == pytest.approx(fl.obj, abs=1e-8)
+    torch.testing.assert_close(back.W, fl.W)
+    fl.backfit(maxiter=2, extrapolate=False)
+    back.backfit(maxiter=2, extrapolate=False)
+    assert back.obj == pytest.approx(fl.obj, abs=1e-6)
+
+
+def test_kronecker_rejects_known_S():
+    Y = _kron_data()
+    with pytest.raises(NotImplementedError):
+        Flash(Y, S=0.5, var_type=(1, 2), device="cpu", verbose=0)
+    with pytest.raises(ValueError):
+        Flash(Y, var_type=(0, 2), device="cpu", verbose=0)
