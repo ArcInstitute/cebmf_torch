@@ -812,6 +812,34 @@ def test_compiled_slab_densities_give_the_same_fit(compile_setting):
     torch.testing.assert_close(fl.L, ref.L)
 
 
+def test_compiled_slab_versions_are_bounded(compile_setting):
+    """Every mix of grad mode and beta.requires_grad, scalar and per-entry beta, several sizes:
+    at most 4 compiled versions (grad or not x beta rank), under torch's limit of 8."""
+    E = compile_setting
+    graphs = []
+
+    def counting(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    torch._dynamo.reset()
+    E.set_compile(True, backend=counting)
+    fn = E.PointLaplace._slab_fn
+    for n in (50, 73, 120):
+        x, s = torch.randn(n, dtype=torch.float64), torch.rand(n, dtype=torch.float64) + 0.5
+        for beta0 in (torch.tensor(0.3, dtype=torch.float64), torch.full((n,), 0.3, dtype=torch.float64)):
+            for grad_mode in (True, False):
+                for req in (True, False):
+                    beta = beta0.clone().requires_grad_(req)
+                    with torch.set_grad_enabled(grad_mode):
+                        out = E._slab_call(fn, x, s, beta)
+                    torch.testing.assert_close(out.detach(), fn(x, s, beta0))
+                    assert out.requires_grad == (grad_mode and req)
+    assert E._compiled[fn] is not None
+    assert 1 < len(graphs) <= 4
+    torch._dynamo.reset()
+
+
 def test_failed_compile_falls_back_to_eager(compile_setting):
     E = compile_setting
 

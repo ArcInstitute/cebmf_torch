@@ -169,7 +169,17 @@ def _slab_call(fn, x: Tensor, s: Tensor, beta: Tensor) -> Tensor:
             cf = None
         _compiled[fn] = cf
     cf = _compiled[fn]
-    return fn(x, s, beta) if cf is None else cf(x, s, beta)
+    if cf is None:
+        return fn(x, s, beta)
+    # Two call patterns only: with a gradient (grad mode on, inputs as given) or without one
+    # (no_grad, detached inputs). Compiled code is specialised on the grad mode and on each
+    # input's requires_grad, so passing the mixed cases through (grad mode off while beta
+    # requires grad, e.g. a loss evaluated under no_grad; or the reverse) adds versions; with
+    # scalar and per-entry beta that exceeded torch's recompile limit of 8 per function.
+    if torch.is_grad_enabled() and (beta.requires_grad or x.requires_grad or s.requires_grad):
+        return cf(x, s, beta)
+    with torch.no_grad():
+        return cf(x.detach(), s.detach(), beta.detach())
 
 
 def _norm_logpdf(x: Tensor, var: Tensor) -> Tensor:
