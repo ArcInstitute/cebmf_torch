@@ -10,7 +10,7 @@ memory.
 
 Usage:
     uv run python benchmarks/flash_scale.py --n-per-group 7700 --groups 15 --genes 8000 \
-        --kmax 20 --backfit-maxiter 20 [--dtype float32] [--var-type kronecker]
+        --kmax 20 --backfit-maxiter 20 [--dtype float32] [--var-type kronecker] [--known-se]
 """
 
 import argparse
@@ -36,7 +36,7 @@ def simulate(G, n, P, K, missing, seed):
     for g in range(G):
         cols = rng.random(P) < missing
         Y[np.ix_(groups == g, cols)] = np.nan
-    return Y, groups
+    return Y, groups, sd
 
 
 VAR_TYPES = {"group_column": "group_column", "column": 2, "row": 1, "constant": 0, "kronecker": (1, 2)}
@@ -57,6 +57,11 @@ def main():
     ap.add_argument("--group-prior", action="store_true", help="separate prior per group on the loadings")
     ap.add_argument("--unbatched", action="store_true", help="fit group priors in a loop (for comparison)")
     ap.add_argument(
+        "--known-se",
+        action="store_true",
+        help="pass an N x P matrix of known SEs (noisy variance: S^2 + estimated variance per cell)",
+    )
+    ap.add_argument(
         "--var-type",
         default="group_column",
         choices=list(VAR_TYPES),
@@ -66,7 +71,10 @@ def main():
     a = ap.parse_args()
 
     t0 = time.perf_counter()
-    Y, groups = simulate(a.groups, a.n_per_group, a.genes, a.true_k, a.missing, a.seed)
+    Y, groups, sd = simulate(a.groups, a.n_per_group, a.genes, a.true_k, a.missing, a.seed)
+    # Known SEs for the noisy model: half of the true residual SD of each entry.
+    S = (0.5 * sd[groups]).astype(Y.dtype) if a.known_se else None
+    del sd
     out = {"N": Y.shape[0], "P": Y.shape[1], "observed": float(np.isfinite(Y).mean()), **vars(a)}
     out["simulate_s"] = time.perf_counter() - t0
     dev = a.device
@@ -77,9 +85,9 @@ def main():
 
     t0 = time.perf_counter()
     fl = Flash(
-        Y, var_type=VAR_TYPES[a.var_type], row_groups=groups, dtype=getattr(torch, a.dtype), device=dev, verbose=1
+        Y, S=S, var_type=VAR_TYPES[a.var_type], row_groups=groups, dtype=getattr(torch, a.dtype), device=dev, verbose=1
     )
-    del Y
+    del Y, S
     fl.add_intercept(groups=True)
     sync()
     out["init_intercept_s"] = time.perf_counter() - t0

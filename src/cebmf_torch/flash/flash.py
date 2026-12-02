@@ -63,6 +63,8 @@ class FlashResult:
     fitted_g: list
     fixed: list
     history: list = field(default_factory=list)
+    #: Noisy variance: estimated SD added to S, per cell of ``var_type`` (sqrt(sigma^2_c)).
+    extra_sd: np.ndarray | None = None
 
     def fitted(self) -> np.ndarray:
         """Posterior mean of the low-rank part, L F'."""
@@ -93,9 +95,14 @@ class Flash:
     data : array-like or Tensor
         N x P data matrix; NaN entries are missing.
     S : float, array-like or None
-        Known standard errors (scalar, (N,), (P,) or (N, P)). With ``S`` the
-        noise is fixed (flashier ``var_type = NULL``); combining given and
-        estimated variances is not implemented.
+        Known standard errors (scalar, (N,), (P,) or (N, P)). With
+        ``var_type=None`` the noise is fixed at ``S``. With an estimated
+        ``var_type`` as well, as in flashier: if ``S`` is a scalar or a vector
+        along the dimension of ``var_type`` (rows for 1, columns for 2), the
+        estimated SDs are bounded below by ``S``; otherwise (an N x P matrix, or a
+        vector along the other dimension) the variance of entry (i, j) is
+        ``S_ij^2 + sigma^2_c`` with ``sigma^2_c`` estimated per cell of
+        ``var_type`` ("noisy" variance). Not available with Kronecker variance.
     var_type : int, str or None
         0 / ``"constant"``, 1 / ``"row"``, 2 / ``"column"`` (flashier codes),
         ``(1, 2)`` / ``"kronecker"`` (tau_ij = tau1_i tau2_j, flashier
@@ -178,12 +185,60 @@ class Flash:
             vt = "kronecker"
         else:
             vt = {0: "constant", 1: "row", 2: "column"}.get(var_type, var_type)
-        if S is not None:
-            if vt is not None:
-                raise NotImplementedError(
-                    "S together with an estimated variance (flashier 'noisy' variance types) is not "
-                    "implemented; pass var_type=None to treat S as the full noise SD."
+        if vt is not None and vt not in ("constant", "row", "column", "group_column", "kronecker"):
+            raise ValueError(
+                "var_type must be 0, 1, 2, (1, 2), 'constant', 'row', 'column', 'kronecker' or 'group_column'"
+            )
+        if S is not None and vt is not None:
+            if vt == "kronecker":
+                raise NotImplementedError("S together with Kronecker variance is not implemented")
+            S_t = _as_tensor(S, dtype, self.device)
+            if S_t.ndim == 0:
+                S_dim = "constant"
+            elif S_t.ndim == 1 and S_t.numel() == self.N and S_t.numel() != self.P:
+                S_dim = "row"
+            elif S_t.ndim == 1 and S_t.numel() == self.P and S_t.numel() != self.N:
+                S_dim = "column"
+            elif S_t.shape == (self.N, self.P):
+                S_dim = None
+            else:
+                raise ValueError("S must be a scalar, a vector of length N or P, or an N x P matrix")
+            if S_dim is not None and not bool((torch.isfinite(S_t) & (S_t > 0)).all()):
+                raise ValueError("S must be finite and positive")
+            if S_dim == "constant" or S_dim == vt:
+                # flashier: tau = pmin(1 / S^2, estimated tau), i.e. SD >= S.
+                self.noise = Noise(
+                    vt,
+                    self.N,
+                    self.P,
+                    estimate=True,
+                    dtype=dtype,
+                    device=self.device,
+                    row_groups=self.row_groups,
+                    tau_max=1.0 / S_t.square(),
                 )
+            else:
+                if S_dim == "row":
+                    S_t = S_t[:, None].expand(self.N, self.P)
+                elif S_dim == "column":
+                    S_t = S_t[None, :].expand(self.N, self.P)
+                bad = ~(torch.isfinite(S_t) & (S_t > 0))
+                if bool((bad & Z).any()):
+                    warnings.warn("Entries with non-finite or non-positive S are treated as missing.", stacklevel=2)
+                Z = Z & ~bad
+                S2 = torch.where(Z, torch.where(Z, S_t, torch.ones_like(S_t)).square(), math.inf)
+                self.noise = Noise(
+                    "noisy",
+                    self.N,
+                    self.P,
+                    estimate=True,
+                    dtype=dtype,
+                    device=self.device,
+                    row_groups=self.row_groups,
+                    base=vt,
+                    S2=S2.contiguous(),
+                )
+        elif S is not None:
             S_t = _as_tensor(S, dtype, self.device)
             if S_t.ndim == 0:
                 kind, tau = "constant", 1.0 / S_t.square()
@@ -202,10 +257,8 @@ class Flash:
                 raise ValueError("S must be a scalar, a vector of length N or P, or an N x P matrix")
             self.noise = Noise(kind, self.N, self.P, estimate=False, dtype=dtype, device=self.device, tau=tau)
         else:
-            if vt not in ("constant", "row", "column", "group_column", "kronecker"):
-                raise ValueError(
-                    "var_type must be 0, 1, 2, (1, 2), 'constant', 'row', 'column', 'kronecker' or 'group_column'"
-                )
+            if vt is None:
+                raise ValueError("var_type=None needs S")
             self.noise = Noise(
                 vt, self.N, self.P, estimate=True, dtype=dtype, device=self.device, row_groups=self.row_groups
             )
@@ -235,10 +288,13 @@ class Flash:
         self.checkpoint_extra: dict = {}
 
         self.R = self.Y.clone()
-        # Kronecker noise: W = sum_k Z * (E[l_k^2] E[f_k^2]' - E[l_k]^2 E[f_k]^2') (N x P) and the
-        # moments each factor last contributed to it (W_rec: l2, l^2, f2, f^2).
+        # Kronecker and noisy noise need E[R^2] entry by entry: they keep
+        # W = sum_k Z * (E[l_k^2] E[f_k^2]' - E[l_k]^2 E[f_k]^2') (N x P) and the moments each factor
+        # last contributed to it (W_rec: l2, l^2, f2, f^2).
         self.kron = self.noise.kind == "kronecker"
-        self.W = torch.zeros_like(self.Y) if self.kron else None
+        self.noisy = self.noise.kind == "noisy"
+        self.track_W = self.kron or self.noisy
+        self.W = torch.zeros_like(self.Y) if self.track_W else None
         self.W_rec = [self.L.clone(), self.L.clone(), self.F.clone(), self.F.clone()]
         self.R2 = self.noise.zeros_stat()  # sum of R^2 per cell (tau-weighted for 'full')
 
@@ -251,7 +307,7 @@ class Flash:
                 dtype=torch.float64
             )
         self.noise.set_counts(counts, log_tau)
-        if self.noise.kind == "group_column" and bool((counts.sum(1) == 0).any()):
+        if self.noise.cells == "group_column" and bool((counts.sum(1) == 0).any()):
             raise ValueError("a row group has no observed entries")
 
         # flashier's default convergence tolerance (flash_init).
@@ -291,10 +347,11 @@ class Flash:
     def _variance_term(self, k: int) -> Tensor:
         """Per-cell sums of Z_ij Var(l_ik f_jk) = Z_ij (E[l^2] E[f^2] - E[l]^2 E[f]^2).
 
-        For Kronecker noise, brings factor k's part of the N x P buffer W up to date instead.
+        For Kronecker and noisy noise, brings factor k's part of the N x P buffer W up to date
+        instead.
         """
-        if self.kron:
-            self._kron_sync([k])
+        if self.track_W:
+            self._W_sync([k])
             return self.noise.zeros_stat()
         l2, f2 = self.L2[:, k], self.F2[:, k]
         ll, ff = self.L[:, k].square(), self.F[:, k].square()
@@ -308,21 +365,87 @@ class Flash:
         return out
 
     def _data_loglik(self) -> Tensor:
+        if self.noisy:
+            return self._noisy_loglik()
         return self.noise.loglik(None if self.kron else self._ER2())
 
     def _update_tau_and_obj(self, update_tau: bool = True) -> None:
         if update_tau:
             if self.kron:
                 self._kron_estimate_tau()
+            elif self.noisy:
+                self._noisy_estimate()
             else:
                 self.noise.update(self._ER2())
         self.obj = float(self.KL.sum() + self._data_loglik())
+
+    # ----------------------------------------------------------- noisy noise
+    def _er2_block(self, r0: int, r1: int) -> Tensor:
+        """E[R^2] for the rows r0:r1 (0 at missing entries)."""
+        return self.R[r0:r1].square().add_(self.W[r0:r1])
+
+    def _noisy_estimate(self, rtol: float = 1e-10, maxiter: int = 100) -> None:
+        """Estimate sigma^2 per cell (flashier estimate.noisy.tau / optimize.noisy).
+
+        In each cell c, sigma^2 minimises f(x) = sum_{ij in c} log(S2_ij + x) + E[R_ij^2] / (S2_ij + x)
+        over [0, max(E[R^2] - S2)]. If f'(0) >= 0 the estimate is 0. Otherwise f' < 0 at 0 and
+        f' >= 0 at the upper end, and a Newton iteration safeguarded by bisection (warm-started at
+        the current estimate, all cells at once, one pass over the data per step) finds a local
+        minimum.
+        """
+        nz = self.noise
+        shape = nz.cell_shape
+        f64 = torch.float64
+        hi = torch.full(shape, -math.inf, dtype=f64, device=self.device)
+        d0 = torch.zeros(shape, dtype=f64, device=self.device)
+        for r0, r1 in self.blocks:
+            E, S2, obs = self._er2_block(r0, r1), nz.S2[r0:r1], self.Z[r0:r1]
+            nz.max_cells(hi, torch.where(obs, E - S2, -math.inf), r0, r1)
+            nz.add_cells(d0, torch.where(obs, (1.0 - E / S2) / S2, 0.0), r0, r1)
+        active = (hi > 0) & (d0 < 0)
+        lo = torch.zeros_like(hi)
+        hi = hi.clamp_min(0.0)
+        x = nz.tau.to(f64)
+        x = torch.where((x > lo) & (x < hi), x, 0.5 * hi)
+        x = torch.where(active, x, torch.zeros_like(x))
+        for _ in range(maxiter):
+            if not bool(active.any()):
+                break
+            d1 = torch.zeros(shape, dtype=f64, device=self.device)
+            d2 = torch.zeros_like(d1)
+            xd = x.to(self.dtype)
+            for r0, r1 in self.blocks:
+                E, obs = self._er2_block(r0, r1), self.Z[r0:r1]
+                inv = torch.where(obs, 1.0 / (nz.S2[r0:r1] + nz.expand(xd, r0, r1)), 0.0)
+                Einv = E * inv
+                nz.add_cells(d1, inv * (1.0 - Einv), r0, r1)
+                nz.add_cells(d2, inv.square() * (2.0 * Einv - 1.0), r0, r1)
+            lo = torch.where(active & (d1 < 0), x, lo)
+            hi = torch.where(active & (d1 >= 0), x, hi)
+            newton = x - d1 / torch.where(d2 > 0, d2, torch.ones_like(d2))
+            ok = (d2 > 0) & (newton > lo) & (newton < hi)
+            xn = torch.where(ok, newton, 0.5 * (lo + hi))
+            done = ((xn - x).abs() <= rtol * xn.abs().clamp_min(1e-300)) | (hi - lo <= rtol * hi)
+            x = torch.where(active, xn, x)
+            active = active & ~done
+        nz.tau = x.to(self.dtype)
+
+    def _noisy_loglik(self) -> Tensor:
+        """-1/2 sum over observed entries of log(2 pi / tau) + tau E[R^2] (flashier calc.obj)."""
+        nz = self.noise
+        total = torch.zeros((), dtype=torch.float64, device=self.device)
+        for r0, r1 in self.blocks:
+            obs = self.Z[r0:r1]
+            tau = nz.block_tau(r0, r1)
+            terms = _LOG_2PI - torch.log(torch.where(obs, tau, 1.0)) + tau * self._er2_block(r0, r1)
+            total += torch.where(obs, terms, 0.0).sum(dtype=torch.float64)
+        return -0.5 * total
 
     # ------------------------------------------------------- Kronecker noise
     def _kron_moments(self) -> list[Tensor]:
         return [self.L2, self.L.square(), self.F2, self.F.square()]
 
-    def _kron_sync(self, ks: list[int]) -> None:
+    def _W_sync(self, ks: list[int]) -> None:
         """Update W for factors ks: add their current variance terms, remove the recorded ones."""
         cur = self._kron_moments()
         ks = [k for k in ks if not all(torch.equal(c[:, k], r[:, k]) for c, r in zip(cur, self.W_rec, strict=True))]
@@ -340,7 +463,7 @@ class Flash:
         for c, r in zip(cur, self.W_rec, strict=True):
             r[:, idx] = c[:, idx]
 
-    def _kron_rebuild(self) -> None:
+    def _W_rebuild(self) -> None:
         """Recompute W from all factors (removes accumulated rounding error)."""
         cur = self._kron_moments()
         self.W_rec = [c.clone() for c in cur]
@@ -408,10 +531,10 @@ class Flash:
     def _drop(self, ks: list[int]) -> None:
         keep = [k for k in range(self.K) if k not in set(ks)]
         idx = torch.as_tensor(keep, dtype=torch.long, device=self.device)
-        if self.kron:
+        if self.track_W:
             for M in (self.L, self.F, self.L2, self.F2):
                 M[:, ks] = 0.0
-            self._kron_sync(list(ks))
+            self._W_sync(list(ks))
         self.W_rec = [r[:, idx] for r in self.W_rec]
         self.L, self.F = self.L[:, idx], self.F[:, idx]
         self.L2, self.F2 = self.L2[:, idx], self.F2[:, idx]
@@ -450,8 +573,8 @@ class Flash:
         self.g[k] = snap["g"]
         self.is_zero[k], self.is_valid[k] = snap["is_zero"], snap["is_valid"]
         self.noise.tau, self.R2, self.obj = snap["tau"], snap["R2"], snap["obj"]
-        if self.kron:
-            self._kron_sync([k])
+        if self.track_W:
+            self._W_sync([k])
 
     def _snapshot_all(self) -> dict:
         return {
@@ -476,8 +599,8 @@ class Flash:
         self.is_zero, self.is_valid = snap["is_zero"], snap["is_valid"]
         self.noise.tau, self.R2, self.obj = snap["tau"], snap["R2"], snap["obj"]
         self._recompute_R()
-        if self.kron:
-            self._kron_rebuild()
+        if self.track_W:
+            self._W_rebuild()
 
     # ------------------------------------------------------- one-factor update
     def _side_args(self, k: int, n: int) -> tuple[Tensor, Tensor]:
@@ -821,10 +944,11 @@ class Flash:
         self.L, self.F, self.L2, self.F2 = L, F, L2, F2
         if self.noise.estimate:
             t = self.noise.tau
-            self.noise.tau = (t + beta * (t - old["tau"])).clamp_min(1e-10)
+            # Precisions stay positive; noisy noise extrapolates its estimated variances (>= 0).
+            self.noise.tau = (t + beta * (t - old["tau"])).clamp_min(0.0 if self.noisy else 1e-10)
         self._recompute_R()
-        if self.kron:
-            self._kron_rebuild()
+        if self.track_W:
+            self._W_rebuild()
         else:
             for k in range(self.K):
                 self.V[k] = self._variance_term(k)
@@ -862,8 +986,8 @@ class Flash:
             M[:, k] = 0.0
         self.KL[k] = 0.0
         self.V[k] = 0.0
-        if self.kron:
-            self._kron_sync([k])
+        if self.track_W:
+            self._W_sync([k])
         self.g[k] = [None, None]
         self.is_zero[k] = True
         self._refresh_R2()
@@ -968,6 +1092,7 @@ class Flash:
             "K": self.K,
             "noise_kind": self.noise.kind,
             "noise_estimate": self.noise.estimate,
+            "noise_base": self.noise.base,
             "group_labels": self.group_labels,
             "L": self.L.cpu(),
             "F": self.F.cpu(),
@@ -1003,7 +1128,8 @@ class Flash:
         fl = cls(data, **kwargs)
         if (state["N"], state["P"]) != (fl.N, fl.P):
             raise ValueError(f"checkpoint is for a {state['N']} x {state['P']} matrix, data are {fl.N} x {fl.P}")
-        if (state["noise_kind"], state["noise_estimate"]) != (fl.noise.kind, fl.noise.estimate):
+        saved = (state["noise_kind"], state["noise_estimate"], state.get("noise_base"))
+        if saved != (fl.noise.kind, fl.noise.estimate, fl.noise.base):
             raise ValueError("checkpoint was saved with another noise structure")
         if state["group_labels"] is not None and list(state["group_labels"]) != list(fl.group_labels or []):
             raise ValueError("checkpoint was saved with other row groups")
@@ -1020,8 +1146,8 @@ class Flash:
         fl.history = list(state["history"])
         fl.checkpoint_extra = state["extra"]
         fl._recompute_R()
-        if fl.kron:
-            fl._kron_rebuild()
+        if fl.track_W:
+            fl._W_rebuild()
         fl._refresh_R2()
         fl._update_tau_and_obj(update_tau=False)
         if abs(fl.obj - state["obj"]) > 1e-6 * max(1.0, abs(state["obj"])):
@@ -1063,6 +1189,14 @@ class Flash:
         if self.noise.kind == "full":
             t = self.noise.tau
             var_tau = float(torch.where(self.Z, 1.0 / torch.where(self.Z, t, 1.0), 0.0).sum(dtype=torch.float64))
+        elif self.noisy:
+            nz = self.noise
+            var_tau = sum(
+                float(
+                    torch.where(self.Z[r0:r1], nz.S2[r0:r1] + nz.expand(nz.tau, r0, r1), 0.0).sum(dtype=torch.float64)
+                )
+                for r0, r1 in self.blocks
+            )
         elif self.kron:
             v1, v2 = (torch.where(t > 0, 1.0 / torch.where(t > 0, t, 1.0), 0.0) for t in self.noise.split())
             var_tau = sum(float(v1[r0:r1] @ (self._Zb(r0, r1) @ v2)) for r0, r1 in self.blocks)
@@ -1086,6 +1220,7 @@ class Flash:
             F_lfsr=F_lfsr,
             pve=pve,
             residuals_sd=rsd,
+            extra_sd=np64(self.noise.tau.clamp_min(0).sqrt()) if self.noisy else None,
             fitted_g=[list(gk) for gk in self.g],
             fixed=fixed,
             history=list(self.history),

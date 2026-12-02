@@ -95,6 +95,29 @@ simulate_kron <- function(N, P, K, seed, missing = 0) {
   Y
 }
 
+# Noisy variance: known S plus an estimated variance per row / column / overall.
+simulate_noisy <- function(N, P, K, seed, S, extra_sd, missing = 0) {
+  set.seed(seed)
+  L <- matrix(rnorm(N * K) * (runif(N * K) < 0.3), N, K)
+  L <- L %*% diag(seq(2.5, by = -0.5, length.out = K), K)
+  F <- matrix(rnorm(P * K) * (runif(P * K) < 0.5), P, K)
+  sd <- sqrt(S^2 + extra_sd^2)
+  Y <- L %*% t(F) + matrix(rnorm(N * P), N, P) * sd
+  if (missing > 0) Y[runif(N * P) < missing] <- NA
+  Y
+}
+
+# Estimated extra variance per slice (noisy variance types): 1 / tau - S^2, averaged over the
+# observed entries of each slice (it is constant within a slice).
+noisy_extra_var <- function(fl, S, Y, var_type) {
+  tau <- fl$flash_fit$tau
+  S2 <- matrix(S^2, nrow(Y), ncol(Y), byrow = is.vector(S) && length(S) == ncol(Y))
+  v <- 1 / tau - S2
+  v[is.na(Y)] <- NA
+  if (var_type == 0) return(mean(v, na.rm = TRUE))
+  as.numeric(apply(v, var_type, mean, na.rm = TRUE))
+}
+
 run_case <- function(name, Y, S = NULL, var_type = 0L, prior = ebnm_point_normal,
                      intercept = FALSE, Kmax = 5, backfit = TRUE) {
   fl <- flash_init(Y, S = S, var_type = var_type) |> flash_set_verbose(0)
@@ -108,11 +131,13 @@ run_case <- function(name, Y, S = NULL, var_type = 0L, prior = ebnm_point_normal
   if (backfit) fl <- flash_backfit(fl)
   elbo_backfit <- fl$elbo
   fl <- flash_nullcheck(fl)
+  noisy <- !is.null(S) && !is.null(var_type) && is.null(fl$residuals_sd)
+  extra_var <- if (noisy) noisy_extra_var(fl, S, Y, var_type) else NULL
   c(list(name = name, Y = ifelse(is.na(Y), -999, Y), S = S,
          var_type = if (is.null(var_type)) "none" else var_type,
          intercept = intercept, Kmax = Kmax,
          elbo_init = elbo_init, elbo_greedy = elbo_greedy, k_greedy = k_greedy,
-         elbo_backfit = elbo_backfit),
+         elbo_backfit = elbo_backfit, noisy_extra_var = extra_var),
     summarise_fit(fl))
 }
 
@@ -127,6 +152,24 @@ Y4[!is.na(Y4)] <- Y4[!is.na(Y4)] + rnorm(sum(!is.na(Y4)), 0, 0.1)
 Y5 <- simulate_kron(120, 60, 3, seed = 15)
 Y6 <- simulate_kron(150, 80, 4, seed = 16, missing = 0.15)
 
+# Noisy (S^2 + estimated) and bounded (SD >= S) variance types.
+set.seed(17)
+S7 <- matrix(runif(120 * 60, 0.2, 0.8), 120, 60)
+Y7 <- simulate_noisy(120, 60, 3, seed = 18, S = S7, extra_sd = outer(rep(1, 120), runif(60, 0, 0.6)),
+                     missing = 0.1)
+set.seed(19)
+S8 <- matrix(runif(100 * 70, 0.3, 0.7), 100, 70)
+Y8 <- simulate_noisy(100, 70, 3, seed = 20, S = S8, extra_sd = 0.4) +
+  outer(rep(1, 100), rnorm(70, 0, 0.5))
+set.seed(21)
+S9 <- runif(60, 0.3, 0.9)   # one SE per column; extra variance per row
+Y9 <- simulate_noisy(110, 60, 3, seed = 22, S = outer(rep(1, 110), S9),
+                     extra_sd = outer(runif(110, 0, 0.7), rep(1, 60)), missing = 0.1)
+set.seed(23)
+S10 <- runif(60, 0.3, 0.9)  # SE per column with a per-column variance: SD >= S
+Y10 <- simulate_noisy(110, 60, 3, seed = 24, S = outer(rep(1, 110), S10 * runif(60, 0.6, 1.4)),
+                      extra_sd = 0, missing = 0.1)
+
 data(gtex)
 gtex_sub <- gtex[1:300, ]
 
@@ -139,7 +182,15 @@ flash_cases <- list(
   run_case("gtex_vt2_pn", gtex_sub, var_type = 2L, Kmax = 4),
   run_case("dense_kron_pn", Y5, var_type = c(1L, 2L)),
   run_case("missing_kron_pl_intercept", Y6, var_type = c(1L, 2L), prior = ebnm_point_laplace,
-           intercept = TRUE)
+           intercept = TRUE),
+  run_case("noisy_vt2_pn", Y7, S = S7, var_type = 2L),
+  run_case("noisy_vt0_pl_intercept", Y8, S = S8, var_type = 0L, prior = ebnm_point_laplace,
+           intercept = TRUE),
+  run_case("noisy_vt1_colS_pn", Y9, S = S9, var_type = 1L),
+  run_case("bound_vt2_colS_pn", Y10, S = S10, var_type = 2L),
+  # Kmax = 3: a weak 4th factor exists, but whether greedy finds it depends on the random
+  # start of the rank-one initialisation (R's RNG in flashier, torch's in cebmf_torch).
+  run_case("bound_vt1_scalarS_pn", Y9, S = 0.6, var_type = 1L, Kmax = 3)
 )
 write_json(flash_cases, file.path(out_dir, "flash_reference.json"),
            digits = NA, auto_unbox = TRUE, matrix = "rowmajor", null = "null")

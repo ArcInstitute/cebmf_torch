@@ -79,8 +79,32 @@ column) and ``(1, 2)`` (Kronecker, flashier's ``c(1, 2)``: the precision of entr
 (i, j) is :math:`\tau_{ij} = \tau^{(1)}_i \tau^{(2)}_j`). In addition,
 ``var_type="group_column"`` estimates one variance per (row group, column), given
 ``row_groups``. With known standard errors ``S`` (scalar, row or column vector, or
-matrix) and ``var_type=None`` the noise is fixed. Combining known and estimated
-variance (flashier's "noisy" variance types) is not implemented yet.
+matrix) and ``var_type=None`` the noise is fixed.
+
+Known and estimated variance can be combined by passing both ``S`` and
+``var_type``. As in flashier, the shape of ``S`` decides the model:
+
+* **Noisy** -- ``S`` is an N x P matrix, or a vector along the other dimension (one SE
+  per column with ``var_type=1``, per row with ``var_type=2``, either with
+  ``var_type=0``): :math:`\mathrm{Var}(E_{ij}) = S_{ij}^2 + \sigma^2_c`, with
+  :math:`\sigma^2_c` estimated per cell of ``var_type`` (overall, row, column or
+  (group, column)).
+* **Bounded** -- ``S`` is a scalar, or a vector along the dimension of ``var_type``: the
+  variance is estimated as without ``S``, but the SD is at least ``S`` (flashier's
+  ``pmin(1/S^2, tau)``).
+
+For the noisy model each :math:`\sigma^2_c` minimises
+:math:`\sum_{ij \in c} \log(S_{ij}^2 + x) + E[R_{ij}^2] / (S_{ij}^2 + x)` over
+:math:`x \ge 0` (flashier's ``optimize.noisy``); all cells are solved at once by a
+Newton iteration safeguarded by bisection. ``result().extra_sd`` holds
+:math:`\sigma_c` and ``residuals_sd`` is ``None``, as in flashier. Like Kronecker
+variance, the noisy model keeps the posterior-variance part of :math:`E[R^2]` as an
+N x P matrix, and :math:`S^2` as another. Backfit extrapolation moves
+:math:`\sigma^2_c` (flashier moves the precisions :math:`\tau_{ij}`); this changes the
+path, not the fixed point. ``var_type="group_column"`` with an ``S`` matrix gives
+:math:`S_{ij}^2 + \sigma^2_{g(i), j}`, e.g. per-construct standard errors plus an extra
+variance per (cell line, gene). The noisy Kronecker model is not implemented
+(flashier has it only for data without missing entries).
 
 As in flashier, the Kronecker precisions are estimated by alternating
 :math:`\tau^{(1)}_i = n_i / \sum_j \tau^{(2)}_j E[R_{ij}^2]` and
@@ -144,4 +168,4 @@ temporary memory. Use ``dtype=torch.float64`` (default) when ELBO differences
 matter: flashier's convergence tolerance is :math:`\sqrt{\epsilon}\,NP`.
 
 Not implemented yet: tensors, low-rank or sparse data input, posterior
-samplers, "noisy" variance types, parallel backfits and timeouts.
+samplers, noisy Kronecker variance, parallel backfits and timeouts.

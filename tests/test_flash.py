@@ -142,6 +142,9 @@ def test_flash_matches_flashier(case):
     np.testing.assert_allclose(res.pve, case["pve"], atol=2e-3)
     if case["residuals_sd"]:
         np.testing.assert_allclose(res.residuals_sd, case["residuals_sd"], rtol=1e-3)
+    if case.get("noisy_extra_var") is not None:
+        # Noisy variance: the estimated variance added to S^2, per row / column / overall.
+        np.testing.assert_allclose(res.extra_sd**2, case["noisy_extra_var"], atol=1e-3)
     if case.get("residuals_sd_kron"):
         # Row and column SDs are identified only up to a common scale: compare the products.
         rows, cols = (np.array(v) for v in case["residuals_sd_kron"])
@@ -391,5 +394,104 @@ def test_kronecker_rejects_known_S():
     Y = _kron_data()
     with pytest.raises(NotImplementedError):
         Flash(Y, S=0.5, var_type=(1, 2), device="cpu", verbose=0)
+    with pytest.raises(NotImplementedError):
+        Flash(Y, S=np.full(Y.shape, 0.5), var_type=(1, 2), device="cpu", verbose=0)
     with pytest.raises(ValueError):
         Flash(Y, var_type=(0, 2), device="cpu", verbose=0)
+
+
+# ------------------------------------------------------------- noisy / bounded noise
+def _noisy_data(seed=0, N=80, P=50, K=2, missing=0.1):
+    rng = np.random.default_rng(seed)
+    L = rng.normal(size=(N, K)) * (rng.random((N, K)) < 0.4) * 2
+    F = rng.normal(size=(P, K)) * (rng.random((P, K)) < 0.5)
+    S = rng.uniform(0.2, 0.8, size=(N, P))
+    extra = rng.uniform(0.0, 0.6, size=P)
+    Y = L @ F.T + rng.normal(size=(N, P)) * np.sqrt(S**2 + extra**2)
+    Y[rng.random((N, P)) < missing] = np.nan
+    return Y, S
+
+
+@pytest.mark.parametrize(
+    ("S_shape", "var_type", "kind"),
+    [
+        ("scalar", 1, "row"),  # SD >= S
+        ("cols", 2, "column"),  # SD_j >= S_j
+        ("rows", 1, "row"),
+        ("cols", 1, "noisy"),  # S_j^2 + sigma_i^2
+        ("rows", 2, "noisy"),
+        ("rows", 0, "noisy"),
+        ("matrix", 2, "noisy"),
+        ("matrix", 0, "noisy"),
+    ],
+)
+def test_S_with_var_type_follows_flashier(S_shape, var_type, kind):
+    Y, S = _noisy_data()
+    S_arg = {"scalar": 0.5, "rows": S[:, 0], "cols": S[0], "matrix": S}[S_shape]
+    fl = Flash(Y, S=S_arg, var_type=var_type, device="cpu", verbose=0)
+    assert fl.noise.kind == kind
+    fl.greedy(Kmax=2)
+    if kind != "noisy":
+        sd = fl.result().residuals_sd
+        assert (sd >= np.broadcast_to(np.asarray(S_arg), sd.shape) - 1e-9).all()
+
+
+def test_noisy_estimate_is_the_cell_minimum():
+    """sigma^2 per column minimises f(x) = sum log(S2 + x) + E[R^2] / (S2 + x) (checked on a grid)."""
+    Y, S = _noisy_data(seed=3)
+    fl = Flash(Y, S=S, var_type=2, device="cpu", verbose=0).greedy(Kmax=2)
+    sig2 = fl.noise.tau.numpy()
+    E = (fl.R.square() + fl.W).numpy()
+    Z = fl.Z.numpy()
+    S2 = S**2
+    for j in range(fl.P):
+        e, s2 = E[Z[:, j], j], S2[Z[:, j], j]
+
+        def f(x, e=e, s2=s2):
+            return np.sum(np.log(s2 + x) + e / (s2 + x))
+
+        grid = np.linspace(0, max(np.max(e - s2), 1e-12), 2001)
+        best = grid[np.argmin([f(x) for x in grid])]
+        assert f(sig2[j]) <= f(best) + 1e-8
+
+
+def test_noisy_with_tiny_S_matches_estimated_variance():
+    Y, _ = _noisy_data(seed=4)
+    a = Flash(Y, var_type=2, device="cpu", verbose=0).greedy(Kmax=2)
+    b = Flash(Y, S=np.full(Y.shape, 1e-5), var_type=2, device="cpu", verbose=0).greedy(Kmax=2)
+    assert b.noise.kind == "noisy"
+    assert b.obj == pytest.approx(a.obj, rel=1e-6)
+    np.testing.assert_allclose(b.result().extra_sd, a.result().residuals_sd, rtol=1e-4)
+
+
+def test_noisy_group_column():
+    """Noisy variance per (row group, column): one group equals per-column noisy variance, and the
+    grouped fit gives every group its own sigma^2."""
+    Y, groups = _stacked(seed=7)
+    S = np.random.default_rng(7).uniform(0.1, 0.4, size=Y.shape)
+    one = Flash(Y, S=S, var_type="group_column", row_groups=np.zeros(len(Y)), device="cpu", verbose=0)
+    col = Flash(Y, S=S, var_type=2, device="cpu", verbose=0)
+    one.greedy(Kmax=2)
+    col.greedy(Kmax=2)
+    assert one.obj == pytest.approx(col.obj, abs=1e-6)
+    fl = Flash(Y, S=S, var_type="group_column", row_groups=groups, device="cpu", verbose=0)
+    assert fl.noise.kind == "noisy" and fl.noise.cells == "group_column"
+    fl.add_intercept(groups=True)
+    fl.greedy(Kmax=3).backfit(maxiter=20)
+    torch.testing.assert_close(fl.W, _kron_W(fl))
+    res = fl.result()
+    assert res.extra_sd.shape == (3, Y.shape[1])
+    assert res.residuals_sd is None
+
+
+def test_noisy_save_load(tmp_path):
+    Y, S = _noisy_data(seed=5)
+    kw = {"S": S, "var_type": 1, "device": "cpu", "verbose": 0}
+    fl = Flash(Y, **kw).greedy(Kmax=2)
+    fl.backfit(maxiter=3)
+    ck = tmp_path / "fit.pt"
+    fl.save(str(ck))
+    back = Flash.load(str(ck), Y, **kw)
+    assert back.obj == pytest.approx(fl.obj, abs=1e-8)
+    with pytest.raises(ValueError):
+        Flash.load(str(ck), Y, S=S, var_type=2, device="cpu", verbose=0)
